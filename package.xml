@@ -1,31 +1,24 @@
 <?xml version="1.0"?>
-<package format="2">
+<package format="3">
   <name>difec_ron</name>
-  <version>1.0.0</version>
-  <description>Implementation of the paper "Distributed formation-enforcing control for UAVs robust to observation"</description>
-
-  <author email="vrbamato@fel.cvut.cz">Matouš Vrba</author>
-  <maintainer email="vrbamato@fel.cvut.cz">Matouš Vrba</maintainer>
-
-  <license>MIT</license>
-
-  <buildtool_depend>catkin</buildtool_depend>
-
-  <depend>roscpp</depend>
-  <depend>dynamic_reconfigure</depend>
-  <depend>libopencv-dev</depend>
-  <depend>tf2</depend>
-  <depend>tf2_geometry_msgs</depend>
-  <depend>eigen_conversions</depend>
-  <depend>mrs_lib</depend>
-  <depend>mrs_msgs</depend>
-  <depend>message_runtime</depend>
-  <depend>nodelet</depend>
+  <version>0.1.0</version>
+  <description>Distributed formation enforcing control robust to observation noise</description>
+  <maintainer email="viktor.walter@fel.cvut.cz">Viktor Walter</maintainer>
+  <license>GPL-3.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <build_depend>eigen</build_depend>
+  <build_depend>boost</build_depend>
+  <depend>rclcpp</depend>
+  <depend>tf2_eigen</depend>
+  <depend>tf2_ros</depend>
   <depend>visualization_msgs</depend>
-
-  <export>
-    <nodelet plugin="${prefix}/nodelets.xml" />
-    generate_messages_cpp
-  </export>
-
+  <depend>mrs_msgs</depend>
+  <depend>mrs_lib</depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>uvdar_relative_pose_simulator</exec_depend>
+  <exec_depend>mrs_multirotor_simulator</exec_depend>
+  <exec_depend>mrs_uav_core</exec_depend>
+  <exec_depend>mrs_uav_autostart</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
 </package>

@@ -1,20 +1,19 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -e
 
-if_is_link=`readlink $0`
-command_name=$0
-if [[ if_is_link ]]; then
-  command_name=$if_is_link
-fi
+script_dir=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+export DIFEC_TMUX_DIR="$script_dir"
+export DIFEC_WORKSPACE="${DIFEC_WORKSPACE:-$(cd -- "$script_dir/../.." && pwd)}"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-82}"
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
 
-MY_PATH=`dirname "$if_is_link"`
-MY_PATH=`( cd "$MY_PATH" && pwd )`
-cd $MY_PATH
+source "$script_dir/three_drones_env.sh"
+for package in difec_ron uvdar_relative_pose_simulator rmw_zenoh_cpp; do
+  if ! ros2 pkg prefix "$package" >/dev/null; then
+    printf 'Missing %s. Build and source the workspace at %s.\n' "$package" "$DIFEC_WORKSPACE" >&2
+    exit 1
+  fi
+done
 
-# remove the old link
-rm .tmuxinator.yml
-
-# link the session file to .tmuxinator.yml
-ln three_drones.yml .tmuxinator.yml
-
-# start tmuxinator
-tmuxinator
+exec tmuxinator start -p "$script_dir/three_drones.yml" "$@"
