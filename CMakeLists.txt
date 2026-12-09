@@ -20,7 +20,10 @@ ament_target_dependencies(formation_control rclcpp tf2_eigen tf2_ros visualizati
 
 install(TARGETS formation_control DESTINATION lib/${PROJECT_NAME})
 install(FILES config/formation.csv DESTINATION share/${PROJECT_NAME}/config)
+install(PROGRAMS scripts/rviz_formation_tf.py DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY rviz DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY config/mrs_simulation DESTINATION share/${PROJECT_NAME}/config)
 install(FILES launch/formation_control.launch.py launch/mrs_simulation.launch.py
+  launch/formation_view.launch.py
   DESTINATION share/${PROJECT_NAME}/launch)
 ament_package()

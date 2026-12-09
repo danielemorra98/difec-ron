@@ -82,27 +82,22 @@ done
 
 ### View debug markers in RViz
 
-Run RViz in the **commands** window so it inherits the simulation's ROS settings.
+Run the saved layout from the **commands** window while the simulation is running.
 
 ```bash
-ros2 run rviz2 rviz2
+ros2 launch difec_ron formation_view.launch.py
 ```
 
-Set **Global Options → Fixed Frame** to `uav1/fcu_untilted` and use
-**Add → By topic** to select displays under `/uav1/formation_control`.
+The colored arrows are the live simulator poses of UAV 1 (blue), UAV 2 (green),
+and UAV 3 (pink). The yellow triangle is the desired formation relative to
+UAV 1. The launcher connects UAV 1's TF tree to the simulator's ground-truth
+frame so RViz can show both together. This optional launch is for the MRS
+simulation.
 
-| Topic suffix | Display type | What it shows |
-| --- | --- | --- |
-| `visualization_formation` | MarkerArray | Desired formation in UAV 1's frame |
-| `visualization_u` | Marker | Computed velocity |
-| `visualization_omega` | Marker | Computed heading rate |
-| `visualization_p_c12` | MarkerArray | Position correction components |
-| `visualization_psi_comp` | MarkerArray | Heading correction components |
-| `visualization_p_c1` | MarkerArray | Intermediate geometry and covariance ellipsoids in DIFEC-RON |
-
-For UAV 2 or UAV 3, use its topic prefix and corresponding `fcu_untilted`
-frame. The detailed markers are generated when there is a subscriber and
+Expand **Displays** to turn on UAV 1's velocity, correction terms, or covariance
+ellipsoids. The detailed markers are generated when there is a subscriber and
 observations arrive. They are available with `control.enabled=false`.
+Press Ctrl+C in the **commands** window to close the RViz launch.
 
 ### Stop the session
 
@@ -132,3 +127,38 @@ the desired arguments. Use `seed:=42` to select the random seed. For a compariso
 the visibility envelope, set `noise_scale:=0.0 dropout_probability:=0.0
 marker_dropout_probability:=0.0 use_noise:=false`. Set only `use_noise:=false`
 to keep noisy observations while disabling DIFEC's covariance-aware control terms.
+
+## Record and compare a two-phase experiment
+
+Build both packages first. From the workspace root, source Jazzy and the
+workspace, then run the experiment script in a regular terminal.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+/usr/bin/python3 difec-ron/scripts/run_formation_experiment.py --output bags/difec-comparison-01
+```
+
+The runner opens a new detached tmux session on ROS domain 83. Use `--domain`
+to select a different unused domain. It records an MCAP bag, arms the simulated
+drones, switches to offboard, and waits for a stable hover. It then enables
+plain DIFEC for 10 simulation seconds and switches all three controllers to
+DIFEC-RON for another 10 simulation seconds. The observation generator stays
+noisy throughout. The runner saves the phase timestamps and configuration
+beside the bag and closes the tmux session when it finishes.
+
+Create the plots from the same Jazzy environment with Python, NumPy, and
+Matplotlib installed.
+
+```bash
+/usr/bin/python3 difec-ron/scripts/plot_formation_experiment.py bags/difec-comparison-01
+```
+
+The `plots/` directory contains the full-run timeline, a comparison aligned
+to each phase start, and a CSV with the per-phase metrics. The metrics use
+simulator ground truth at synchronized timestamps and report horizontal
+edge-length error and relative heading error.
+
+This is a sequential comparison. DIFEC-RON starts from the formation reached
+by plain DIFEC. Use independently restarted runs to compare convergence from
+the same initial formation.

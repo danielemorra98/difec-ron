@@ -77,7 +77,7 @@ namespace difec_ron
       if (!std::isfinite(repeat_rate) || repeat_rate <= 0.0)
         throw std::invalid_argument("control.repeat_rate must be finite and positive");
 
-      declare_parameter("control.enabled", false);
+      const bool control_enabled = declare_parameter("control.enabled", false);
       declare_parameter("control.use_noise", true);
       declare_parameter("control.planar", false);
       declare_parameter("control.repeat_commands", false);
@@ -133,12 +133,16 @@ namespace difec_ron
                 m_pub_vis_formation->publish(visualization::formation_vis(m_uav_frame_id, m_formation, now()));
               }
             }
-            if (parameter.get_name() == "control.enabled" && !parameter.as_bool())
-              m_last_vel_out.reset();
+            if (parameter.get_name() == "control.enabled")
+            {
+              const bool enabled = parameter.as_bool();
+              if (!enabled)
+                m_last_vel_out.reset();
+              RCLCPP_INFO(get_logger(), "Formation control %s", enabled ? "enabled" : "disabled");
+            }
           }
         });
-
-
+      RCLCPP_INFO(get_logger(), "Formation control starts %s", control_enabled ? "enabled" : "disabled");
     }
 
   private:
@@ -156,7 +160,7 @@ namespace difec_ron
     {
       if (msg->poses.empty())
       {
-        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: No neighbors detected out of " << m_formation.size()-1 << " total neighbors. Doing nothing.");
+        RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: No neighbors detected out of " << m_formation.size()-1 << " total neighbors. Doing nothing.");
         return;
       }
       RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Receiving detections of " << msg->poses.size() << " neighbors out of " << m_formation.size()-1 << " total neighbors.");
@@ -205,7 +209,7 @@ namespace difec_ron
         // ignore unexpected IDs
         if (!formation_agent_opt.has_value())
         {
-          RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Received detection of neighbor with unexpected ID" << pose.id << ". Ignoring.");
+          RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 1000, "[FormationControl]: Received detection of neighbor with unexpected ID" << pose.id << ". Ignoring.");
           continue;
         }
 
@@ -307,8 +311,6 @@ namespace difec_ron
         m_last_vel_out = vel_out;
         m_pub_vel_ref->publish(vel_out);
       }
-      else
-        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "Control is disabled, not publishing to MRS UAV pipeline!");
     }
     //}
     
