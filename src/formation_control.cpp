@@ -60,16 +60,6 @@ namespace difec_ron
       det_t detected;
     };
 
-    struct visualization_t
-    {
-      visualization_t(const bool visualize) : visualize(visualize) {};
-      const bool visualize;
-
-      MarkerArray p_cs;
-      MarkerArray psi_cs;
-      MarkerArray p_c2s;
-    };
-    
     //}
 
   public:
@@ -113,7 +103,7 @@ namespace difec_ron
         [this](const Detections::ConstSharedPtr msg) { process_msg(msg); });
       m_tim_vel_cmd = rclcpp::create_timer(this, get_clock(), rclcpp::Duration::from_seconds(1.0 / repeat_rate),
         [this]() { velocity_command_loop(); });
-      m_pub_vis_formation->publish(formation_vis(m_formation, now()));
+      m_pub_vis_formation->publish(visualization::formation_vis(m_uav_frame_id, m_formation, now()));
       m_parameter_callback = add_on_set_parameters_callback(
         [this](const std::vector<rclcpp::Parameter>& parameters) {
           rcl_interfaces::msg::SetParametersResult result;
@@ -140,7 +130,7 @@ namespace difec_ron
               {
                 m_formation = std::move(*updated);
                 m_last_vel_out.reset();
-                m_pub_vis_formation->publish(formation_vis(m_formation, now()));
+                m_pub_vis_formation->publish(visualization::formation_vis(m_uav_frame_id, m_formation, now()));
               }
             }
             if (parameter.get_name() == "control.enabled" && !parameter.as_bool())
@@ -148,60 +138,6 @@ namespace difec_ron
           }
         });
 
-      /* visualization colors //{ */
-      
-      // linear velocity colors
-      m_vis_u_color.a = 1.0;
-      m_vis_u_color.r = 1.0;
-      m_vis_u_color.b = 1.0;
-      
-      m_vis_p1_color.a = 1.0;
-      m_vis_p1_color.r = 0.5;
-      m_vis_p1_color.g = 0.5;
-      m_vis_p1_color.b = 1.0;
-      
-      m_vis_pmd_color.a = 0.5;
-      m_vis_pmd_color.r = 0.5;
-      m_vis_pmd_color.g = 0.5;
-      m_vis_pmd_color.b = 1.0;
-      
-      m_vis_p2_color.a = 1.0;
-      m_vis_p2_color.r = 0.5;
-      m_vis_p2_color.g = 1.0;
-      m_vis_p2_color.b = 0.5;
-      
-      m_vis_pmdR_color.a = 0.5;
-      m_vis_pmdR_color.r = 0.5;
-      m_vis_pmdR_color.g = 1.0;
-      m_vis_pmdR_color.b = 0.5;
-      
-      
-      // rotation speed colors
-      m_vis_omega_color.a = 1.0;
-      m_vis_omega_color.g = 1.0;
-      m_vis_omega_color.b = 1.0;
-      
-      m_vis_psidc_color.a = 1.0;
-      m_vis_psidc_color.r = 1.0;
-      m_vis_psidc_color.g = 0.2;
-      m_vis_psidc_color.b = 0.2;
-      
-      m_vis_psidm_color.a = 0.5;
-      m_vis_psidm_color.r = 1.0;
-      m_vis_psidm_color.g = 0.2;
-      m_vis_psidm_color.b = 0.2;
-      
-      m_vis_psi_bearing_r_color.a = 1.0;
-      m_vis_psi_bearing_r_color.r = 0.5;
-      m_vis_psi_bearing_r_color.g = 1.0;
-      m_vis_psi_bearing_r_color.b = 0.2;
-      
-      m_vis_psi_bearing_o_color.a = 0.5;
-      m_vis_psi_bearing_o_color.r = 0.2;
-      m_vis_psi_bearing_o_color.g = 1.0;
-      m_vis_psi_bearing_o_color.b = 0.2;
-      
-      //}
 
     }
 
@@ -313,7 +249,9 @@ namespace difec_ron
       const double fil_freq = 1.0 / period;
 
       // Only calculate component visualizations when subscribed.
-      visualization_t vis(m_pub_vis_p_cs->get_subscription_count() > 0 || m_pub_vis_psi_cs->get_subscription_count() > 0 || m_pub_vis_p_c1s->get_subscription_count() > 0);
+      visualization::DebugMarkers vis(m_pub_vis_p_cs->get_subscription_count() > 0 ||
+        m_pub_vis_psi_cs->get_subscription_count() > 0 ||
+        m_pub_vis_p_c1s->get_subscription_count() > 0);
 
       // | ----------------------- APPLY DIFEC ---------------------- |
       vec3_t u;
@@ -346,10 +284,10 @@ namespace difec_ron
       }
       RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Constrained action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
 
-      m_pub_vis_formation->publish(formation_vis(m_formation, this->now()));
-      m_pub_vis_u->publish(visualization::vector_vis(m_uav_frame_id, u, now, m_vis_u_color));
-      m_pub_vis_omega->publish(visualization::heading_vis(m_uav_frame_id, omega, now, m_vis_omega_color));
-      if (vis.visualize)
+      m_pub_vis_formation->publish(visualization::formation_vis(m_uav_frame_id, m_formation, this->now()));
+      m_pub_vis_u->publish(visualization::velocity_vis(m_uav_frame_id, u, now));
+      m_pub_vis_omega->publish(visualization::heading_rate_vis(m_uav_frame_id, omega, now));
+      if (vis.enabled)
       {
         m_pub_vis_p_cs->publish(vis.p_cs);
         m_pub_vis_psi_cs->publish(vis.psi_cs);
@@ -375,7 +313,9 @@ namespace difec_ron
     //}
     
     /* difec_ron() method //{ */
-    std::pair<vec3_t, double> difec_ron(const std::vector<agent_meas_t>& agent_meass, const rclcpp::Time& now, const double fil_freq, visualization_t& vis)
+    std::pair<vec3_t, double> difec_ron(
+      const std::vector<agent_meas_t>& agent_meass, const rclcpp::Time& now,
+      const double fil_freq, visualization::DebugMarkers& vis)
     {
       // prepare the necessary constants
       const double l = get_parameter("control.admissible_overshoot_probability").as_double();
@@ -442,108 +382,15 @@ namespace difec_ron
         omega_accum_1 += clamp(tmp1, 0.0, tmp2);
         omega_accum_2 += clamp(psi_c - d.psi, 0.0, m.psi - d.psi);
     
-        /* visualization stuff //{ */
-    
-        if (vis.visualize)
+        if (vis.enabled)
         {
-          // Positional components
-          {
-            Marker p_c1d_vis = visualization::vector_vis(m_uav_frame_id, p_c1 - d.p, now, m_vis_p1_color);
-            p_c1d_vis.id = 4*meas.detected.id;
-            p_c1d_vis.ns = "p^c1 - p^d";
-            
-            Marker p_md_vis = visualization::vector_vis(m_uav_frame_id, p_md, now, m_vis_pmd_color);
-            p_md_vis.id = 4*meas.detected.id + 1;
-            p_md_vis.ns = "p^m - p^d";
-            
-            Marker p_c2dR_vis = visualization::vector_vis(m_uav_frame_id, p_c2 - p_dRp, now, m_vis_p2_color);
-            p_c2dR_vis.id = 4*meas.detected.id + 2;
-            p_c2dR_vis.ns = "p^c2 - p^dR'";
-            
-            Marker p_mdR_vis = visualization::vector_vis(m_uav_frame_id, p_mdRp, now, m_vis_pmdR_color);
-            p_mdR_vis.id = 4*meas.detected.id + 3;
-            p_mdR_vis.ns = "p^m - p^dR'";
-            
-            vis.p_cs.markers.push_back(p_c1d_vis);
-            vis.p_cs.markers.push_back(p_md_vis);
-            vis.p_cs.markers.push_back(p_c2dR_vis);
-            vis.p_cs.markers.push_back(p_mdR_vis);
-          }
-    
-          // Rotational components
-          {
-            Marker psi_cd_vis = visualization::heading_vis(m_uav_frame_id, 2*(psi_c - d.psi), now, m_vis_psidc_color);
-            psi_cd_vis.id = 4*meas.detected.id + 1;
-            psi_cd_vis.ns = "2*(psi^c - psi^d)";
-            
-            Marker psi_cm_vis = visualization::heading_vis(m_uav_frame_id, 2*(m.psi - d.psi), now, m_vis_psidm_color);
-            psi_cm_vis.id = 4*meas.detected.id + 2;
-            psi_cm_vis.ns = "2*(psi^m - psi^d)";
-            
-            Marker psi_bearing_restrained_vis = visualization::heading_vis(m_uav_frame_id, tmp1, now, m_vis_psi_bearing_r_color);
-            psi_bearing_restrained_vis.id = 4*meas.detected.id + 3;
-            psi_bearing_restrained_vis.ns = "p^d'*S'*p^c3";
-            
-            Marker psi_bearing_orig_vis = visualization::heading_vis(m_uav_frame_id, tmp2, now, m_vis_psi_bearing_o_color);
-            psi_bearing_orig_vis.id = 4*meas.detected.id + 4;
-            psi_bearing_orig_vis.ns = "p^d'*S'*p^m";
-            
-            vis.psi_cs.markers.push_back(psi_cd_vis);
-            vis.psi_cs.markers.push_back(psi_cm_vis);
-            vis.psi_cs.markers.push_back(psi_bearing_restrained_vis);
-            vis.psi_cs.markers.push_back(psi_bearing_orig_vis);
-          }
-
-          // construction of p_c2
-          {
-            Marker p_dR_vis = visualization::vector_vis(m_uav_frame_id, p_dR, now, m_vis_p1_color);
-            p_dR_vis.id = 8*meas.detected.id;
-            p_dR_vis.ns = "p^dR";
-            
-            Marker p_dRp_vis = visualization::vector_vis(m_uav_frame_id, p_dRp, now, m_vis_p1_color);
-            p_dRp_vis.id = 8*meas.detected.id + 1;
-            p_dRp_vis.ns = "p^dR'";
-            
-            Marker p_m_vis = visualization::vector_vis(m_uav_frame_id, m.p, now, m_vis_p1_color);
-            p_m_vis.id = 8*meas.detected.id + 2;
-            p_m_vis.ns = "p^m";
-            
-            Marker p_sig_vis = visualization::heading_uncertainty_vis(
-              m_uav_frame_id, p_dR, m.sig, now, m_vis_pmdR_color);
-            p_sig_vis.id = 8*meas.detected.id + 3;
-            p_sig_vis.ns = "sig_m";
-            
-            Marker p_Ct_vis = visualization::covariance_vis(
-              m_uav_frame_id, p_dRp, C_t, now, m_vis_psidc_color, get_logger(), *get_clock());
-            p_Ct_vis.id = 8*meas.detected.id + 4;
-            p_Ct_vis.ns = "C_t";
-            
-            Marker p_Cm_vis = visualization::covariance_vis(
-              m_uav_frame_id, m.p, m.C, now, m_vis_psidc_color, get_logger(), *get_clock());
-            p_Cm_vis.id = 8*meas.detected.id + 5;
-            p_Cm_vis.ns = "C_m";
-            
-            Marker p_Cc_vis = visualization::covariance_vis(
-              m_uav_frame_id, m.p, C_c, now, m_vis_psidm_color, get_logger(), *get_clock());
-            p_Cc_vis.id = 8*meas.detected.id + 6;
-            p_Cc_vis.ns = "C_c";
-            
-            Marker p_c2_vis = visualization::vector_vis(m_uav_frame_id, p_c2, now, m_vis_p2_color);
-            p_c2_vis.id = 8*meas.detected.id + 7;
-            p_c2_vis.ns = "p^c2";
-            
-            vis.p_c2s.markers.push_back(p_dR_vis);
-            vis.p_c2s.markers.push_back(p_dRp_vis);
-            vis.p_c2s.markers.push_back(p_m_vis);
-            vis.p_c2s.markers.push_back(p_sig_vis);
-            vis.p_c2s.markers.push_back(p_Ct_vis);
-            vis.p_c2s.markers.push_back(p_Cm_vis);
-            vis.p_c2s.markers.push_back(p_Cc_vis);
-            vis.p_c2s.markers.push_back(p_c2_vis);
-          }
+          visualization::append_difec_ron_debug(
+            vis, m_uav_frame_id, now, m.id,
+            {p_c1 - d.p, p_md, p_c2 - p_dRp, p_mdRp,  // Position components
+             2*(psi_c - d.psi), 2*(m.psi - d.psi), tmp1, tmp2,  // Heading components
+             p_dR, p_dRp, m.p, m.sig, C_t, m.C, C_c, p_c2},  // Covariance construction
+            get_logger(), *get_clock());
         }
-    
-        //}
       }
     
       const vec3_t u = k_e*(u_accum_1 + u_accum_2);
@@ -556,7 +403,9 @@ namespace difec_ron
     //}
 
     /* difec() method //{ */
-    std::pair<vec3_t, double> difec(const std::vector<agent_meas_t>& agent_meass, const rclcpp::Time& now, const double fil_freq, visualization_t& vis)
+    std::pair<vec3_t, double> difec(
+      const std::vector<agent_meas_t>& agent_meass, const rclcpp::Time& now,
+      const double fil_freq, visualization::DebugMarkers& vis)
     {
       // prepare the necessary constants
       const double k_e = get_parameter("control.proportional_constant").as_double()/fil_freq;
@@ -601,36 +450,9 @@ namespace difec_ron
         omega_accum_1 += psi_1.value();
         omega_accum_2 += psi_2.value();
     
-        /* visualization stuff //{ */
-    
-        if (vis.visualize)
-        {
-          // Positional components
-          Marker u_1_vis = visualization::vector_vis(m_uav_frame_id, u_1, now, m_vis_p1_color);
-          u_1_vis.id = 4*meas.detected.id;
-          u_1_vis.ns = "u1";
-    
-          Marker u_2_vis = visualization::vector_vis(m_uav_frame_id, u_2, now, m_vis_pmd_color);
-          u_2_vis.id = 4*meas.detected.id + 1;
-          u_2_vis.ns = "u2";
-    
-          vis.p_cs.markers.push_back(u_1_vis);
-          vis.p_cs.markers.push_back(u_2_vis);
-    
-          // Rotational components
-          Marker psi1_vis = visualization::heading_vis(m_uav_frame_id, psi_1.value(), now, m_vis_psidc_color);
-          psi1_vis.id = 4*meas.detected.id + 2;
-          psi1_vis.ns = "psi1";
-    
-          Marker psi2_vis = visualization::heading_vis(m_uav_frame_id, 2*psi_1.value(), now, m_vis_psidm_color);
-          psi2_vis.id = 4*meas.detected.id + 3;
-          psi2_vis.ns = "psi2";
-    
-          vis.psi_cs.markers.push_back(psi1_vis);
-          vis.psi_cs.markers.push_back(psi2_vis);
-        }
-    
-        //}
+        if (vis.enabled)
+          visualization::append_difec_debug(
+            vis, m_uav_frame_id, now, m.id, u_1, u_2, psi_1.value());
       }
     
       const vec3_t u = k_e*(u_accum_1 + u_accum_2);
@@ -747,81 +569,10 @@ namespace difec_ron
     }
     //}
 
-    // --------------------------------------------------------------
-    // |                  Visualization functions                   |
-    // --------------------------------------------------------------
-
-    /* formation_vis() method //{ */
-    MarkerArray formation_vis(const std::vector<agent_t>& formation, const rclcpp::Time& time) const
-    {
-      MarkerArray ret;
-      if (formation.empty())
-        return ret;
-
-      /* arrows //{ */
-
-      for (const auto& agent : formation)
-      {
-        Marker arrow;
-        
-        arrow.id = agent.id;
-        arrow.ns = agent.uav_name;
-        arrow.header.frame_id = m_uav_frame_id;
-        arrow.header.stamp = time;
-        arrow.frame_locked = true;
-        arrow.type = Marker::ARROW;
-        arrow.pose.orientation.w = 1.0;
-        arrow.scale.x = 0.05; // shaft diameter
-        arrow.scale.y = 0.15; // head diameter
-        arrow.color.r = 1.0;
-        arrow.color.g = 1.0;
-        arrow.color.a = 1.0;
-        
-        const vec3_t& des_pos = agent.desired_relative_pose.p;
-        arrow.points.push_back(mrs_lib::geometry::fromEigen(des_pos));
-        
-        const vec3_t des_pos_ori = des_pos + anax_t(agent.desired_relative_pose.psi.value(), vec3_t::UnitZ())*vec3_t::UnitX();
-        arrow.points.push_back(mrs_lib::geometry::fromEigen(des_pos_ori));
-        
-        ret.markers.push_back(arrow);
-      }
-        
-      //}
-
-      /* lines //{ */
-      Marker lines;
-      lines.id = -1;
-      lines.ns = "formation";
-      lines.header.frame_id = m_uav_frame_id;
-      lines.header.stamp = time;
-      lines.frame_locked = true;
-      lines.type = Marker::LINE_STRIP;
-      lines.pose.orientation.w = 1.0;
-      lines.scale.x = 0.03; // line segment width
-      lines.color.r = 1.0;
-      lines.color.g = 1.0;
-      lines.color.a = 1.0;
-
-      // add the positions of the agents
-      for (const auto& agent : formation)
-        lines.points.push_back(mrs_lib::geometry::fromEigen(agent.desired_relative_pose.p));
-      lines.points.push_back(mrs_lib::geometry::fromEigen(formation.front().desired_relative_pose.p));
-
-      ret.markers.push_back(lines);
-      
-      //}
-
-      return ret;
-    }
-    //}
-
     boost::circular_buffer<double> m_period_buffer{50};
     std::optional<rclcpp::Time> m_prev_action_time;
     std::optional<VelocityReference> m_last_vel_out;
 
-    std_msgs::msg::ColorRGBA m_vis_u_color, m_vis_p1_color, m_vis_pmd_color, m_vis_p2_color, m_vis_pmdR_color;
-    std_msgs::msg::ColorRGBA m_vis_omega_color, m_vis_psidc_color, m_vis_psidm_color;
-    std_msgs::msg::ColorRGBA m_vis_psi_bearing_r_color, m_vis_psi_bearing_o_color;
 
     tf2_ros::Buffer m_tf_buffer;
     tf2_ros::TransformListener m_tf_listener;

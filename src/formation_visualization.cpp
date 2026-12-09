@@ -10,15 +10,18 @@
 #include <Eigen/Geometry>
 #include <mrs_lib/geometry/conversions_eigen.h>
 #include <rclcpp/logging.hpp>
+#include <std_msgs/msg/color_rgba.hpp>
 
 namespace difec_ron::visualization
 {
   using Marker = visualization_msgs::msg::Marker;
+  using MarkerArray = visualization_msgs::msg::MarkerArray;
+  using Color = std_msgs::msg::ColorRGBA;
   using vec3_t = Eigen::Vector3d;
   using mat3_t = Eigen::Matrix3d;
   using quat_t = Eigen::Quaterniond;
 
-  Marker vector_vis(
+  static Marker vector_vis(
     const std::string& frame_id, const vec3_t& vec,
     const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
   {
@@ -39,7 +42,7 @@ namespace difec_ron::visualization
     return mkr;
   }
 
-  Marker heading_vis(
+  static Marker heading_vis(
     const std::string& frame_id, const double hdg,
     const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
   {
@@ -66,7 +69,7 @@ namespace difec_ron::visualization
     return inv_sqrt_2pi / sig * std::exp(-T(0.5) * a * a);
   }
 
-  Marker heading_uncertainty_vis(
+  static Marker heading_uncertainty_vis(
     const std::string& frame_id, const vec3_t& mean, const double sig,
     const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
   {
@@ -148,7 +151,7 @@ namespace difec_ron::visualization
     }
   }
 
-  Marker covariance_vis(
+  static Marker covariance_vis(
     const std::string& frame_id, const vec3_t& mean, const mat3_t& cov,
     const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color,
     const rclcpp::Logger& logger, rclcpp::Clock& clock)
@@ -183,5 +186,152 @@ namespace difec_ron::visualization
     mkr.scale.z = 2.0 * std::sqrt(evals.z());
 
     return mkr;
+  }
+
+  static Color color(float red, float green, float blue, float alpha)
+  {
+    Color result;
+    result.r = red;
+    result.g = green;
+    result.b = blue;
+    result.a = alpha;
+    return result;
+  }
+
+  static const auto u_color = color(1.0f, 0.0f, 1.0f, 1.0f);
+  static const auto p1_color = color(0.5f, 0.5f, 1.0f, 1.0f);
+  static const auto pmd_color = color(0.5f, 0.5f, 1.0f, 0.5f);
+  static const auto p2_color = color(0.5f, 1.0f, 0.5f, 1.0f);
+  static const auto pmdR_color = color(0.5f, 1.0f, 0.5f, 0.5f);
+  static const auto omega_color = color(0.0f, 1.0f, 1.0f, 1.0f);
+  static const auto psidc_color = color(1.0f, 0.2f, 0.2f, 1.0f);
+  static const auto psidm_color = color(1.0f, 0.2f, 0.2f, 0.5f);
+  static const auto psi_bearing_r_color = color(0.5f, 1.0f, 0.2f, 1.0f);
+  static const auto psi_bearing_o_color = color(0.2f, 1.0f, 0.2f, 0.5f);
+
+  MarkerArray formation_vis(
+    const std::string& frame_id, const std::vector<agent_t>& formation, const rclcpp::Time& time)
+  {
+    MarkerArray ret;
+    if (formation.empty())
+      return ret;
+
+    for (const auto& agent : formation)
+    {
+      Marker arrow;
+
+      arrow.id = agent.id;
+      arrow.ns = agent.uav_name;
+      arrow.header.frame_id = frame_id;
+      arrow.header.stamp = time;
+      arrow.frame_locked = true;
+      arrow.type = Marker::ARROW;
+      arrow.pose.orientation.w = 1.0;
+      arrow.scale.x = 0.05; // shaft diameter
+      arrow.scale.y = 0.15; // head diameter
+      arrow.color.r = 1.0;
+      arrow.color.g = 1.0;
+      arrow.color.a = 1.0;
+
+      const vec3_t& des_pos = agent.desired_relative_pose.p;
+      arrow.points.push_back(mrs_lib::geometry::fromEigen(des_pos));
+
+      const vec3_t des_pos_ori = des_pos + Eigen::AngleAxisd(agent.desired_relative_pose.psi.value(), vec3_t::UnitZ())*vec3_t::UnitX();
+      arrow.points.push_back(mrs_lib::geometry::fromEigen(des_pos_ori));
+
+      ret.markers.push_back(arrow);
+    }
+
+    Marker lines;
+    lines.id = -1;
+    lines.ns = "formation";
+    lines.header.frame_id = frame_id;
+    lines.header.stamp = time;
+    lines.frame_locked = true;
+    lines.type = Marker::LINE_STRIP;
+    lines.pose.orientation.w = 1.0;
+    lines.scale.x = 0.03; // line segment width
+    lines.color.r = 1.0;
+    lines.color.g = 1.0;
+    lines.color.a = 1.0;
+
+    // add the positions of the agents
+    for (const auto& agent : formation)
+      lines.points.push_back(mrs_lib::geometry::fromEigen(agent.desired_relative_pose.p));
+    lines.points.push_back(mrs_lib::geometry::fromEigen(formation.front().desired_relative_pose.p));
+
+    ret.markers.push_back(lines);
+
+    return ret;
+  }
+
+  Marker velocity_vis(const std::string& frame_id, const vec3_t& velocity, const rclcpp::Time& time)
+  {
+    return vector_vis(frame_id, velocity, time, u_color);
+  }
+
+  Marker heading_rate_vis(const std::string& frame_id, double heading_rate, const rclcpp::Time& time)
+  {
+    return heading_vis(frame_id, heading_rate, time, omega_color);
+  }
+
+  static void add_marker(MarkerArray& array, Marker marker, std::uint64_t id, const char* ns)
+  {
+    marker.id = id;
+    marker.ns = ns;
+    array.markers.push_back(std::move(marker));
+  }
+
+  void append_difec_debug(
+    DebugMarkers& markers, const std::string& frame_id, const rclcpp::Time& time,
+    std::uint64_t id, const vec3_t& u1, const vec3_t& u2, double psi1)
+  {
+    add_marker(markers.p_cs, vector_vis(frame_id, u1, time, p1_color), 4*id, "u1");
+    add_marker(markers.p_cs, vector_vis(frame_id, u2, time, pmd_color), 4*id + 1, "u2");
+    add_marker(markers.psi_cs, heading_vis(frame_id, psi1, time, psidc_color), 4*id + 2, "psi1");
+    add_marker(markers.psi_cs, heading_vis(frame_id, 2*psi1, time, psidm_color), 4*id + 3, "psi2");
+  }
+
+  void append_difec_ron_debug(
+    DebugMarkers& markers, const std::string& frame_id, const rclcpp::Time& time,
+    std::uint64_t id, const DifecRonDebug& debug, const rclcpp::Logger& logger, rclcpp::Clock& clock)
+  {
+    add_marker(markers.p_cs, vector_vis(frame_id, debug.corrected_position_error, time, p1_color),
+      4*id, "p^c1 - p^d");
+    add_marker(markers.p_cs, vector_vis(frame_id, debug.position_error, time, pmd_color),
+      4*id + 1, "p^m - p^d");
+    add_marker(markers.p_cs, vector_vis(frame_id, debug.corrected_rotated_error, time, p2_color),
+      4*id + 2, "p^c2 - p^dR'");
+    add_marker(markers.p_cs, vector_vis(frame_id, debug.rotated_error, time, pmdR_color),
+      4*id + 3, "p^m - p^dR'");
+
+    add_marker(markers.psi_cs, heading_vis(frame_id, debug.corrected_heading_error, time, psidc_color),
+      4*id + 1, "2*(psi^c - psi^d)");
+    add_marker(markers.psi_cs, heading_vis(frame_id, debug.heading_error, time, psidm_color),
+      4*id + 2, "2*(psi^m - psi^d)");
+    add_marker(markers.psi_cs, heading_vis(frame_id, debug.corrected_bearing_term, time, psi_bearing_r_color),
+      4*id + 3, "p^d'*S'*p^c3");
+    add_marker(markers.psi_cs, heading_vis(frame_id, debug.bearing_term, time, psi_bearing_o_color),
+      4*id + 4, "p^d'*S'*p^m");
+
+    add_marker(markers.p_c2s, vector_vis(frame_id, debug.rotated_target, time, p1_color),
+      8*id, "p^dR");
+    add_marker(markers.p_c2s, vector_vis(frame_id, debug.enveloped_target, time, p1_color),
+      8*id + 1, "p^dR'");
+    add_marker(markers.p_c2s, vector_vis(frame_id, debug.measured_position, time, p1_color),
+      8*id + 2, "p^m");
+    add_marker(markers.p_c2s, heading_uncertainty_vis(frame_id, debug.rotated_target, debug.heading_sigma, time, pmdR_color),
+      8*id + 3, "sig_m");
+    add_marker(markers.p_c2s, covariance_vis(frame_id, debug.enveloped_target, debug.target_covariance,
+        time, psidc_color, logger, clock),
+      8*id + 4, "C_t");
+    add_marker(markers.p_c2s, covariance_vis(frame_id, debug.measured_position, debug.measured_covariance,
+        time, psidc_color, logger, clock),
+      8*id + 5, "C_m");
+    add_marker(markers.p_c2s, covariance_vis(frame_id, debug.enveloped_target, debug.combined_covariance,
+        time, psidm_color, logger, clock),
+      8*id + 6, "C_c");
+    add_marker(markers.p_c2s, vector_vis(frame_id, debug.corrected_position, time, p2_color),
+      8*id + 7, "p^c2");
   }
 }
