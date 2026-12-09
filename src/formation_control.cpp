@@ -5,36 +5,44 @@
 
 /* includes etc. //{ */
 
-#include "main.h"
-
-#include <cmath>
-#include <thread>
 #include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <optional>
 
+#include <boost/algorithm/string.hpp>
 #include <boost/circular_buffer.hpp>
-
-#include <yaml-cpp/yaml.h>
-
-#include <nodelet/nodelet.h>
-
-#include <visualization_msgs/Marker.h>
-#include <visualization_msgs/MarkerArray.h>
-#include <mrs_msgs/VelocityReferenceStamped.h>
-
-#include <mrs_lib/scope_timer.h>
-#include <difec_ron/FormationControlParamsConfig.h>
-
-//}
+#include <rclcpp/rclcpp.hpp>
+#include <tf2_eigen/tf2_eigen.hpp>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/transform_listener.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+#include <mrs_msgs/msg/pose_with_covariance_array_stamped.hpp>
+#include <mrs_msgs/msg/velocity_reference_stamped.hpp>
+#include <mrs_lib/geometry/conversions_eigen.h>
+#include <mrs_lib/geometry/cyclic.h>
+#include <mrs_lib/geometry/misc.h>
+#include <mrs_lib/math.h>
+#include <mrs_lib/utils.h>
 
 namespace difec_ron
 {
-  class FormationControl : public nodelet::Nodelet
+  using vec3_t = Eigen::Vector3d;
+  using quat_t = Eigen::Quaterniond;
+  using anax_t = Eigen::AngleAxisd;
+  using mat3_t = Eigen::Matrix3d;
+  using mat6_t = Eigen::Matrix<double, 6, 6>;
+  using rads_t = mrs_lib::geometry::sradians;
+
+  using Detections = mrs_msgs::msg::PoseWithCovarianceArrayStamped;
+  using VelocityReference = mrs_msgs::msg::VelocityReferenceStamped;
+  using Marker = visualization_msgs::msg::Marker;
+  using MarkerArray = visualization_msgs::msg::MarkerArray;
+
+  class FormationControl : public rclcpp::Node
   {
 
     /* some common type definitions //{ */
-
-    // shortcut type to the dynamic reconfigure manager template instance
-    using drmgr_t = mrs_lib::DynamicReconfigureMgr<difec_ron::FormationControlParamsConfig>;
 
     struct det_t
     {
@@ -69,87 +77,88 @@ namespace difec_ron
       visualization_t(const bool visualize) : visualize(visualize) {};
       const bool visualize;
 
-      visualization_msgs::MarkerArray p_cs;
-      visualization_msgs::MarkerArray psi_cs;
-      visualization_msgs::MarkerArray p_c2s;
+      MarkerArray p_cs;
+      MarkerArray psi_cs;
+      MarkerArray p_c2s;
     };
     
     //}
 
   public:
-    /* onInit() method //{ */
-    void onInit()
+    FormationControl() : Node("formation_control"), m_tf_buffer(get_clock()), m_tf_listener(m_tf_buffer)
     {
-      ros::NodeHandle nh = nodelet::Nodelet::getMTPrivateNodeHandle();
-      ROS_INFO("[FormationControl]: Waiting for valid time...");
-      ros::Time::waitForValid();
+      m_uav_name = declare_parameter("uav_name", "uav1");
+      m_world_frame_id = declare_parameter("world_frame_id", m_uav_name + "/local_origin");
+      m_uav_frame_id = declare_parameter("uav_frame_id", m_uav_name + "/fcu_untilted");
+      m_compensate_detection_motion = declare_parameter("compensate_detection_motion", true);
+      const double transform_timeout = declare_parameter("transform_lookup_timeout", 0.3);
+      if (!std::isfinite(transform_timeout) || transform_timeout < 0.0)
+        throw std::invalid_argument("transform_lookup_timeout must be finite and nonnegative");
+      m_transform_lookup_timeout = rclcpp::Duration::from_seconds(transform_timeout);
+      const double repeat_rate = declare_parameter("control.repeat_rate", 10.0);
+      if (!std::isfinite(repeat_rate) || repeat_rate <= 0.0)
+        throw std::invalid_argument("control.repeat_rate must be finite and positive");
 
-      m_node_name = "FormationControl";
+      declare_parameter("control.enabled", false);
+      declare_parameter("control.use_noise", true);
+      declare_parameter("control.planar", false);
+      declare_parameter("control.repeat_commands", false);
+      declare_parameter("control.admissible_overshoot_probability", 0.3, range(1e-12, 0.5));
+      declare_parameter("control.proportional_constant", 0.6, range(0.0, 1.0));
+      declare_parameter("constraints.u", 5.0, range(0.0, 10.0));
+      declare_parameter("constraints.omega", 1.5, range(0.0, 10.0));
+      const auto filename = declare_parameter("formation.filename", std::string{});
+      const auto formation = load_formation(m_uav_name, filename);
+      if (!formation)
+        throw std::runtime_error("Could not load formation from " + filename);
+      m_formation = *formation;
 
-      /* Load parameters from ROS //{*/
-      NODELET_INFO("Loading default dynamic parameters:");
-      m_drmgr_ptr = std::make_unique<drmgr_t>(nh, true, m_node_name, boost::bind(&FormationControl::dynparam_callback, this, _1, _2));
-
-      // CHECK LOADING STATUS
-      if (!m_drmgr_ptr->loaded_successfully())
-      {
-        NODELET_ERROR("Some compulsory parameters were not loaded successfully, ending the node");
-        ros::shutdown();
-        return;
-      }
-
-      mrs_lib::ParamLoader pl(nh, m_node_name);
-      // LOAD STATIC PARAMETERS
-      NODELET_INFO("Loading static parameters:");
-      pl.loadParam("uav_name", m_uav_name);
-      pl.loadParam("world_frame_id", m_world_frame_id);
-      pl.loadParam("uav_frame_id", m_uav_frame_id);
-      pl.loadParam("transform_lookup_timeout", m_transform_lookup_timeout);
-      pl.loadParam("throttle_period", m_throttle_period);
-      const double repeat_rate = pl.loadParam2<double>("control/repeat_rate");
-
-      // load the formation
-      const auto formation_opt = load_formation(m_uav_name, m_drmgr_ptr->config.formation__filename);
-
-      // CHECK LOADING STATUS
-      if (!pl.loadedSuccessfully() || !formation_opt.has_value())
-      {
-        NODELET_ERROR("Some compulsory parameters were not loaded successfully, ending the node");
-        ros::shutdown();
-        return;
-      }
-
-      m_formation = formation_opt.value();
-      ROS_INFO_STREAM("[FormationControl]: Loaded formation relative to UAV " << m_uav_name << ": ");
-      print_formation(m_formation);
-      //}
-
-      /* Create publishers and subscribers //{ */
-      // Initialize transformer
-      m_transformer = mrs_lib::Transformer(nh, m_node_name);
-      m_transformer.retryLookupNewest(true);
-
-      mrs_lib::SubscribeHandlerOptions shopts(nh);
-      shopts.no_message_timeout = ros::Duration(5.0);
-      // Initialize subscribers
-      mrs_lib::construct_object(m_sh_detections, shopts, "detections_in");
-
-      m_period_buffer.set_capacity(50);
-
-      //Initialize publishers
-      m_pub_vis_formation = nh.advertise<visualization_msgs::MarkerArray>("visualization_formation", 10);
-      m_pub_vis_p_cs = nh.advertise<visualization_msgs::MarkerArray>("visualization_p_c12", 10);
-      m_pub_vis_psi_cs = nh.advertise<visualization_msgs::MarkerArray>("visualization_psi_comp", 10);
-      m_pub_vis_p_c1s = nh.advertise<visualization_msgs::MarkerArray>("visualization_p_c1", 10);
-      m_pub_vis_u = nh.advertise<visualization_msgs::Marker>("visualization_u", 10);
-      m_pub_vis_omega = nh.advertise<visualization_msgs::Marker>("visualization_omega", 10);
-      m_pub_vel_ref = nh.advertise<mrs_msgs::VelocityReferenceStamped>("velocity_out", 10);
-      //}
-
-      m_tim_vel_cmd = nh.createTimer(ros::Duration(1.0/repeat_rate), &FormationControl::velocity_command_loop, this);
-      m_tim_vel_cmd = nh.createTimer(ros::Duration(1.0), &FormationControl::dynrec_publish_loop, this);
-
-      m_pub_vis_formation.publish(formation_vis(m_formation, ros::Time::now()));
+      m_pub_vis_formation = create_publisher<MarkerArray>("~/visualization_formation", rclcpp::QoS(1).transient_local());
+      m_pub_vis_p_cs = create_publisher<MarkerArray>("~/visualization_p_c12", 10);
+      m_pub_vis_psi_cs = create_publisher<MarkerArray>("~/visualization_psi_comp", 10);
+      m_pub_vis_p_c1s = create_publisher<MarkerArray>("~/visualization_p_c1", 10);
+      m_pub_vis_u = create_publisher<Marker>("~/visualization_u", 10);
+      m_pub_vis_omega = create_publisher<Marker>("~/visualization_omega", 10);
+      m_pub_vel_ref = create_publisher<VelocityReference>("~/velocity_out", 10);
+      m_detections = create_subscription<Detections>(
+        "~/detections_in", rclcpp::SensorDataQoS(),
+        [this](const Detections::ConstSharedPtr msg) { process_msg(msg); });
+      m_tim_vel_cmd = rclcpp::create_timer(this, get_clock(), rclcpp::Duration::from_seconds(1.0 / repeat_rate),
+        [this]() { velocity_command_loop(); });
+      m_pub_vis_formation->publish(formation_vis(m_formation, now()));
+      m_parameter_callback = add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter>& parameters) {
+          rcl_interfaces::msg::SetParametersResult result;
+          result.successful = true;
+          for (const auto& parameter : parameters)
+          {
+            if (parameter.get_name() == "formation.filename" &&
+                !load_formation(m_uav_name, parameter.as_string()))
+            {
+              result.successful = false;
+              result.reason = "Could not load formation";
+              break;
+            }
+          }
+          return result;
+        });
+      m_parameter_update = add_post_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter>& parameters) {
+          for (const auto& parameter : parameters)
+          {
+            if (parameter.get_name() == "formation.filename")
+            {
+              if (auto updated = load_formation(m_uav_name, parameter.as_string()))
+              {
+                m_formation = std::move(*updated);
+                m_last_vel_out.reset();
+                m_pub_vis_formation->publish(formation_vis(m_formation, now()));
+              }
+            }
+            if (parameter.get_name() == "control.enabled" && !parameter.as_bool())
+              m_last_vel_out.reset();
+          }
+        });
 
       /* visualization colors //{ */
       
@@ -206,55 +215,54 @@ namespace difec_ron
       
       //}
 
-      m_main_thread = std::thread(&FormationControl::main_loop, this);
-      m_main_thread.detach();
-
-      std::cout << "----------------------------------------------------------" << std::endl;
     }
-    //}
 
-    // --------------------------------------------------------------
-    // |                    Main implementation                     |
-    // --------------------------------------------------------------
-
-    /* main_loop() method //{ */
-    void main_loop()
+  private:
+    static rcl_interfaces::msg::ParameterDescriptor range(double low, double high)
     {
-      const ros::WallDuration timeout(1.0/10.0);
-      while (ros::ok())
-      {
-        const auto msg_ptr = m_sh_detections.waitForNew(timeout);
-        if (msg_ptr)
-          process_msg(msg_ptr);
-      }
+      rcl_interfaces::msg::ParameterDescriptor descriptor;
+      rcl_interfaces::msg::FloatingPointRange bounds;
+      bounds.from_value = low;
+      bounds.to_value = high;
+      descriptor.floating_point_range.push_back(bounds);
+      return descriptor;
     }
-    //}
 
-    /* process_msg() method //{ */
-    void process_msg(const mrs_msgs::PoseWithCovarianceArrayStamped::ConstPtr msg)
+    void process_msg(const Detections::ConstSharedPtr& msg)
     {
-      std::scoped_lock lck(m_mutex);
-
       if (msg->poses.empty())
       {
-        ROS_WARN_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: No neighbors detected out of " << m_formation.size()-1 << " total neighbors. Doing nothing.");
+        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: No neighbors detected out of " << m_formation.size()-1 << " total neighbors. Doing nothing.");
         return;
       }
-      ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Receiving detections of " << msg->poses.size() << " neighbors out of " << m_formation.size()-1 << " total neighbors.");
+      RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Receiving detections of " << msg->poses.size() << " neighbors out of " << m_formation.size()-1 << " total neighbors.");
 
-      const ros::Time now = ros::Time::now();
-      static ros::Time prev_action_time = now;
-      const double period = (now - prev_action_time).toSec();
-      m_period_buffer.push_back(period);
-      const double fil_freq = 1.0/median(m_period_buffer);
-
-      const auto tf_opt = m_transformer.getTransform(msg->header.frame_id, msg->header.stamp, m_uav_frame_id, now, m_world_frame_id);
-      if (!tf_opt.has_value())
+      const auto now = this->now();
+      double period = 0.0;
+      if (m_prev_action_time && now > *m_prev_action_time)
       {
-        ROS_ERROR_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Could not lookup transformation from \"" << msg->header.frame_id << "\" to \"" << m_uav_frame_id << "\" through inertial frame \"" << m_world_frame_id << "\", ignoring detection");
+        m_period_buffer.push_back((now - *m_prev_action_time).seconds());
+        period = median(m_period_buffer);
+      }
+      else
+        m_period_buffer.clear();
+
+      geometry_msgs::msg::TransformStamped tf_ros;
+      try
+      {
+        const rclcpp::Time stamp(msg->header.stamp, now.get_clock_type());
+        if (m_compensate_detection_motion)
+          tf_ros = m_tf_buffer.lookupTransform(m_uav_frame_id, now, msg->header.frame_id,
+            stamp, m_world_frame_id, m_transform_lookup_timeout);
+        else
+          tf_ros = m_tf_buffer.lookupTransform(m_uav_frame_id, msg->header.frame_id,
+            stamp, m_transform_lookup_timeout);
+      }
+      catch (const tf2::TransformException& error)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Skipping detection: %s", error.what());
         return;
       }
-      const auto tf_ros = tf_opt.value();
       const Eigen::Isometry3d tf = tf2::transformToEigen(tf_ros);
       const mat3_t tf_rot = tf.rotation();
       const rads_t tf_hdg = mrs_lib::geometry::headingFromRot(tf_rot);
@@ -273,7 +281,7 @@ namespace difec_ron
         // ignore unexpected IDs
         if (!formation_agent_opt.has_value())
         {
-          ROS_WARN_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Received detection of neighbor with unexpected ID" << pose.id << ". Ignoring.");
+          RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Received detection of neighbor with unexpected ID" << pose.id << ". Ignoring.");
           continue;
         }
 
@@ -299,21 +307,30 @@ namespace difec_ron
         // TODO: It should be transformed, but the difference for sigma will typically not be that bad
         const double sig = sqrt(cov_orig(5, 5)); //square root, since covariance has squared elements
 
-        ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Target ID: " << pose.id << " has C: " << std::endl << cov_orig);
-        ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Target ID: " << pose.id << " has heading sigma: " << sig << " rad");
+        RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Target ID: " << pose.id << " has C: " << std::endl << cov_orig);
+        RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Target ID: " << pose.id << " has heading sigma: " << sig << " rad");
 
         // add the measurement to the list
         const det_t det{pose.id, std::move(p), std::move(C), psi, sig};
         agent_meass.push_back({formation_agent_opt.value(), std::move(det)});
       }
 
-      // some debugging shit
-      visualization_t vis(m_pub_vis_p_cs.getNumSubscribers() > 0 || m_pub_vis_psi_cs.getNumSubscribers() > 0 || m_pub_vis_p_c1s.getNumSubscribers() > 0);
+      if (agent_meass.empty())
+        return;
+
+      // The first valid sample establishes the period for the upstream control gain.
+      m_prev_action_time = now;
+      if (period <= 0.0)
+        return;
+      const double fil_freq = 1.0 / period;
+
+      // Only calculate component visualizations when subscribed.
+      visualization_t vis(m_pub_vis_p_cs->get_subscription_count() > 0 || m_pub_vis_psi_cs->get_subscription_count() > 0 || m_pub_vis_p_c1s->get_subscription_count() > 0);
 
       // | ----------------------- APPLY DIFEC ---------------------- |
       vec3_t u;
       double omega;
-      if (m_drmgr_ptr->config.control__use_noise)
+      if (get_parameter("control.use_noise").as_bool())
       {
         const auto action = difec_ron(agent_meass, now, fil_freq, vis);
         u = action.first;
@@ -326,32 +343,34 @@ namespace difec_ron
         omega = action.second;
       }
 
-      ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Calculated action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
-      if (u.norm() > m_drmgr_ptr->config.constraints__u)
-        u = u.normalized()*m_drmgr_ptr->config.constraints__u;
-      if (std::abs(omega) > m_drmgr_ptr->config.constraints__omega)
-        omega = mrs_lib::signum(omega)*m_drmgr_ptr->config.constraints__omega;
+      RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Calculated action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
+      if (get_parameter("control.planar").as_bool())
+        u.z() = 0.0;
+      if (u.norm() > get_parameter("constraints.u").as_double())
+        u = u.normalized()*get_parameter("constraints.u").as_double();
+      if (std::abs(omega) > get_parameter("constraints.omega").as_double())
+        omega = mrs_lib::signum(omega)*get_parameter("constraints.omega").as_double();
 
       if (!u.array().isFinite().all() || !std::isfinite(omega))
       {
-        ROS_ERROR_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Action u or omega is not finite, ignoring!");
+        RCLCPP_ERROR_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Action u or omega is not finite, ignoring!");
         return;
       }
-      ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Constrained action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
+      RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Constrained action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
 
-      m_pub_vis_formation.publish(formation_vis(m_formation, ros::Time::now()));
-      m_pub_vis_u.publish(vector_vis(u, now, m_vis_u_color));
-      m_pub_vis_omega.publish(heading_vis(omega, now, m_vis_omega_color));
+      m_pub_vis_formation->publish(formation_vis(m_formation, this->now()));
+      m_pub_vis_u->publish(vector_vis(u, now, m_vis_u_color));
+      m_pub_vis_omega->publish(heading_vis(omega, now, m_vis_omega_color));
       if (vis.visualize)
       {
-        m_pub_vis_p_cs.publish(vis.p_cs);
-        m_pub_vis_psi_cs.publish(vis.psi_cs);
-        m_pub_vis_p_c1s.publish(vis.p_c2s);
+        m_pub_vis_p_cs->publish(vis.p_cs);
+        m_pub_vis_psi_cs->publish(vis.psi_cs);
+        m_pub_vis_p_c1s->publish(vis.p_c2s);
       }
 
-      if (m_drmgr_ptr->config.control__enabled)
+      if (get_parameter("control.enabled").as_bool())
       {
-        mrs_msgs::VelocityReferenceStamped vel_out;
+        VelocityReference vel_out;
         vel_out.header.frame_id = m_uav_frame_id;
         vel_out.header.stamp = now;
         vel_out.reference.velocity.x = u.x();
@@ -359,23 +378,20 @@ namespace difec_ron
         vel_out.reference.velocity.z = u.z();
         vel_out.reference.heading_rate = omega;
         vel_out.reference.use_heading_rate = true;
-        std::scoped_lock lck(m_last_vel_out_mtx);
         m_last_vel_out = vel_out;
-        m_last_vel_out_set = true;
-        m_pub_vel_ref.publish(vel_out);
+        m_pub_vel_ref->publish(vel_out);
       }
       else
-        ROS_WARN_STREAM_THROTTLE(m_throttle_period, "Control is disabled, not publishing to MRS UAV pipeline!");
-      prev_action_time = now;
+        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "Control is disabled, not publishing to MRS UAV pipeline!");
     }
     //}
     
     /* difec_ron() method //{ */
-    std::pair<vec3_t, double> difec_ron(const std::vector<agent_meas_t>& agent_meass, const ros::Time& now, const double fil_freq, visualization_t& vis)
+    std::pair<vec3_t, double> difec_ron(const std::vector<agent_meas_t>& agent_meass, const rclcpp::Time& now, const double fil_freq, visualization_t& vis)
     {
       // prepare the necessary constants
-      const double l = m_drmgr_ptr->config.control__admissible_overshoot_probability;
-      const double k_e = m_drmgr_ptr->config.control__proportional_constant/fil_freq;
+      const double l = get_parameter("control.admissible_overshoot_probability").as_double();
+      const double k_e = get_parameter("control.proportional_constant").as_double()/fil_freq;
     
       vec3_t u_accum_1 = vec3_t::Zero();
       vec3_t u_accum_2 = vec3_t::Zero();
@@ -394,12 +410,16 @@ namespace difec_ron
         // position difference between measured and desired position
         const vec3_t p_md = m.p - d.p;
 
-        ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Target ID: " << m.id << " has heading sigma: " << m.sig << " rad");
+        RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Target ID: " << m.id << " has heading sigma: " << m.sig << " rad");
     
         // | --------------------- calculate p_c1 --------------------- |
         // TODO: proper inverse calculation and checking
-        const double sig_p = p_md.norm()/sqrt(p_md.transpose() * m.C.inverse() * p_md);
-        const vec3_t p_c1 = sig_p*p_md.normalized()*mrs_lib::probit(l) + m.p;
+        vec3_t p_c1 = m.p;
+        if (!p_md.isZero())
+        {
+          const double sig_p = p_md.norm()/sqrt(p_md.transpose() * m.C.inverse() * p_md);
+          p_c1 += sig_p*p_md.normalized()*mrs_lib::probit(l);
+        }
         const rads_t psi_c = m.sig * mrs_lib::signum(psi_md) * mrs_lib::probit(l) + m.psi;
     
         // | --------------------- calculate p_c2 --------------------- |
@@ -440,19 +460,19 @@ namespace difec_ron
         {
           // Positional components
           {
-            visualization_msgs::Marker p_c1d_vis = vector_vis(p_c1 - d.p, now, m_vis_p1_color);
+            Marker p_c1d_vis = vector_vis(p_c1 - d.p, now, m_vis_p1_color);
             p_c1d_vis.id = 4*meas.detected.id;
             p_c1d_vis.ns = "p^c1 - p^d";
             
-            visualization_msgs::Marker p_md_vis = vector_vis(p_md, now, m_vis_pmd_color);
+            Marker p_md_vis = vector_vis(p_md, now, m_vis_pmd_color);
             p_md_vis.id = 4*meas.detected.id + 1;
             p_md_vis.ns = "p^m - p^d";
             
-            visualization_msgs::Marker p_c2dR_vis = vector_vis(p_c2 - p_dRp, now, m_vis_p2_color);
+            Marker p_c2dR_vis = vector_vis(p_c2 - p_dRp, now, m_vis_p2_color);
             p_c2dR_vis.id = 4*meas.detected.id + 2;
             p_c2dR_vis.ns = "p^c2 - p^dR'";
             
-            visualization_msgs::Marker p_mdR_vis = vector_vis(p_mdRp, now, m_vis_pmdR_color);
+            Marker p_mdR_vis = vector_vis(p_mdRp, now, m_vis_pmdR_color);
             p_mdR_vis.id = 4*meas.detected.id + 3;
             p_mdR_vis.ns = "p^m - p^dR'";
             
@@ -464,19 +484,19 @@ namespace difec_ron
     
           // Rotational components
           {
-            visualization_msgs::Marker psi_cd_vis = heading_vis(2*(psi_c - d.psi), now, m_vis_psidc_color);
+            Marker psi_cd_vis = heading_vis(2*(psi_c - d.psi), now, m_vis_psidc_color);
             psi_cd_vis.id = 4*meas.detected.id + 1;
             psi_cd_vis.ns = "2*(psi^c - psi^d)";
             
-            visualization_msgs::Marker psi_cm_vis = heading_vis(2*(m.psi - d.psi), now, m_vis_psidm_color);
+            Marker psi_cm_vis = heading_vis(2*(m.psi - d.psi), now, m_vis_psidm_color);
             psi_cm_vis.id = 4*meas.detected.id + 2;
             psi_cm_vis.ns = "2*(psi^m - psi^d)";
             
-            visualization_msgs::Marker psi_bearing_restrained_vis = heading_vis(tmp1, now, m_vis_psi_bearing_r_color);
+            Marker psi_bearing_restrained_vis = heading_vis(tmp1, now, m_vis_psi_bearing_r_color);
             psi_bearing_restrained_vis.id = 4*meas.detected.id + 3;
             psi_bearing_restrained_vis.ns = "p^d'*S'*p^c3";
             
-            visualization_msgs::Marker psi_bearing_orig_vis = heading_vis(tmp2, now, m_vis_psi_bearing_o_color);
+            Marker psi_bearing_orig_vis = heading_vis(tmp2, now, m_vis_psi_bearing_o_color);
             psi_bearing_orig_vis.id = 4*meas.detected.id + 4;
             psi_bearing_orig_vis.ns = "p^d'*S'*p^m";
             
@@ -488,35 +508,35 @@ namespace difec_ron
 
           // construction of p_c2
           {
-            visualization_msgs::Marker p_dR_vis = vector_vis(p_dR, now, m_vis_p1_color);
+            Marker p_dR_vis = vector_vis(p_dR, now, m_vis_p1_color);
             p_dR_vis.id = 8*meas.detected.id;
             p_dR_vis.ns = "p^dR";
             
-            visualization_msgs::Marker p_dRp_vis = vector_vis(p_dRp, now, m_vis_p1_color);
+            Marker p_dRp_vis = vector_vis(p_dRp, now, m_vis_p1_color);
             p_dRp_vis.id = 8*meas.detected.id + 1;
             p_dRp_vis.ns = "p^dR'";
             
-            visualization_msgs::Marker p_m_vis = vector_vis(m.p, now, m_vis_p1_color);
+            Marker p_m_vis = vector_vis(m.p, now, m_vis_p1_color);
             p_m_vis.id = 8*meas.detected.id + 2;
             p_m_vis.ns = "p^m";
             
-            visualization_msgs::Marker p_sig_vis = heading_uncertainty_vis(p_dR, m.sig, now, m_vis_pmdR_color);
+            Marker p_sig_vis = heading_uncertainty_vis(p_dR, m.sig, now, m_vis_pmdR_color);
             p_sig_vis.id = 8*meas.detected.id + 3;
             p_sig_vis.ns = "sig_m";
             
-            visualization_msgs::Marker p_Ct_vis = covariance_vis(p_dRp, C_t, now, m_vis_psidc_color);
+            Marker p_Ct_vis = covariance_vis(p_dRp, C_t, now, m_vis_psidc_color);
             p_Ct_vis.id = 8*meas.detected.id + 4;
             p_Ct_vis.ns = "C_t";
             
-            visualization_msgs::Marker p_Cm_vis = covariance_vis(m.p, m.C, now, m_vis_psidc_color);
+            Marker p_Cm_vis = covariance_vis(m.p, m.C, now, m_vis_psidc_color);
             p_Cm_vis.id = 8*meas.detected.id + 5;
             p_Cm_vis.ns = "C_m";
             
-            visualization_msgs::Marker p_Cc_vis = covariance_vis(m.p, C_c, now, m_vis_psidm_color);
+            Marker p_Cc_vis = covariance_vis(m.p, C_c, now, m_vis_psidm_color);
             p_Cc_vis.id = 8*meas.detected.id + 6;
             p_Cc_vis.ns = "C_c";
             
-            visualization_msgs::Marker p_c2_vis = vector_vis(p_c2, now, m_vis_p2_color);
+            Marker p_c2_vis = vector_vis(p_c2, now, m_vis_p2_color);
             p_c2_vis.id = 8*meas.detected.id + 7;
             p_c2_vis.ns = "p^c2";
             
@@ -537,17 +557,17 @@ namespace difec_ron
       const vec3_t u = k_e*(u_accum_1 + u_accum_2);
       const double omega = k_e*(omega_accum_1 + 2*omega_accum_2);
     
-      ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Rotation action components: heading: " << omega_accum_2 << ", bearing: " << omega_accum_1);
+      RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Rotation action components: heading: " << omega_accum_2 << ", bearing: " << omega_accum_1);
     
       return {u, omega};
     }
     //}
 
     /* difec() method //{ */
-    std::pair<vec3_t, double> difec(const std::vector<agent_meas_t>& agent_meass, const ros::Time& now, const double fil_freq, visualization_t& vis)
+    std::pair<vec3_t, double> difec(const std::vector<agent_meas_t>& agent_meass, const rclcpp::Time& now, const double fil_freq, visualization_t& vis)
     {
       // prepare the necessary constants
-      const double k_e = m_drmgr_ptr->config.control__proportional_constant/fil_freq;
+      const double k_e = get_parameter("control.proportional_constant").as_double()/fil_freq;
     
       vec3_t u_accum_1 = vec3_t::Zero();
       vec3_t u_accum_2 = vec3_t::Zero();
@@ -568,7 +588,7 @@ namespace difec_ron
         // just a helper matrix (could be replaced with a cross product)
         const mat3_t S = skew_symmetric(vec3_t::UnitZ());
 
-        ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Target ID: " << m.id << " has heading sigma: " << m.sig << " rad");
+        RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Target ID: " << m.id << " has heading sigma: " << m.sig << " rad");
     
         // | --------------------- calculate u_1 ---------------------- |
         // TODO: proper inverse calculation and checking
@@ -594,11 +614,11 @@ namespace difec_ron
         if (vis.visualize)
         {
           // Positional components
-          visualization_msgs::Marker u_1_vis = vector_vis(u_1, now, m_vis_p1_color);
+          Marker u_1_vis = vector_vis(u_1, now, m_vis_p1_color);
           u_1_vis.id = 4*meas.detected.id;
           u_1_vis.ns = "u1";
     
-          visualization_msgs::Marker u_2_vis = vector_vis(u_2, now, m_vis_pmd_color);
+          Marker u_2_vis = vector_vis(u_2, now, m_vis_pmd_color);
           u_2_vis.id = 4*meas.detected.id + 1;
           u_2_vis.ns = "u2";
     
@@ -606,11 +626,11 @@ namespace difec_ron
           vis.p_cs.markers.push_back(u_2_vis);
     
           // Rotational components
-          visualization_msgs::Marker psi1_vis = heading_vis(psi_1.value(), now, m_vis_psidc_color);
+          Marker psi1_vis = heading_vis(psi_1.value(), now, m_vis_psidc_color);
           psi1_vis.id = 4*meas.detected.id + 2;
           psi1_vis.ns = "psi1";
     
-          visualization_msgs::Marker psi2_vis = heading_vis(2*psi_1.value(), now, m_vis_psidm_color);
+          Marker psi2_vis = heading_vis(2*psi_1.value(), now, m_vis_psidm_color);
           psi2_vis.id = 4*meas.detected.id + 3;
           psi2_vis.ns = "psi2";
     
@@ -624,33 +644,22 @@ namespace difec_ron
       const vec3_t u = k_e*(u_accum_1 + u_accum_2);
       const double omega = k_e*(omega_accum_1 + 2.0*omega_accum_2);
     
-      ROS_INFO_STREAM_THROTTLE(m_throttle_period, "[FormationControl]: Rotation action components: heading: " << omega_accum_2 << ", bearing: " << omega_accum_1);
+      RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Rotation action components: heading: " << omega_accum_2 << ", bearing: " << omega_accum_1);
     
       return {u, omega};
     }
     //}
 
-    /* velocity_command_loop() method //{ */
-    void velocity_command_loop([[maybe_unused]] const ros::TimerEvent& evt)
+    void velocity_command_loop()
     {
-      std::scoped_lock lck(m_last_vel_out_mtx);
-      if (m_drmgr_ptr->config.control__enabled && m_drmgr_ptr->config.control__repeat_commands && m_last_vel_out_set)
+      if (get_parameter("control.enabled").as_bool() &&
+          get_parameter("control.repeat_commands").as_bool() && m_last_vel_out)
       {
-        mrs_msgs::VelocityReferenceStamped vel_out = m_last_vel_out;
-        vel_out.header.stamp = ros::Time::now();
-        m_pub_vel_ref.publish(vel_out);
+        auto velocity = *m_last_vel_out;
+        velocity.header.stamp = now();
+        m_pub_vel_ref->publish(velocity);
       }
     }
-    //}
-
-    /* dynrec_publish_loop() method //{ */
-    void dynrec_publish_loop([[maybe_unused]] const ros::TimerEvent& evt)
-    {
-      // periodically publish the dynamic reconfigure descriptions and values for nimbro
-      m_drmgr_ptr->publish_descriptions();
-      m_drmgr_ptr->update_config(m_drmgr_ptr->config);
-    }
-    //}
 
     // --------------------------------------------------------------
     // |                  Mathematical functions                    |
@@ -736,6 +745,8 @@ namespace difec_ron
         std::swap(nmin, nmax);
       }
       const vec3_t dir = max - min;
+      if (dir.isZero())
+        return vec3_t::Zero();
       const double proj = what.dot(dir)/dir.norm();
       if (proj < nmin || proj > nmax)
         return vec3_t::Zero();
@@ -749,17 +760,17 @@ namespace difec_ron
     // --------------------------------------------------------------
 
     /* vector_vis() method //{ */
-    visualization_msgs::Marker vector_vis(const vec3_t& vec, const ros::Time& time, const std_msgs::ColorRGBA& color) const
+    Marker vector_vis(const vec3_t& vec, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color) const
     {
-      visualization_msgs::Marker mkr;
+      Marker mkr;
       mkr.header.frame_id = m_uav_frame_id;
       mkr.header.stamp = time;
-      mkr.type = visualization_msgs::Marker::ARROW;
+      mkr.type = Marker::ARROW;
       mkr.pose.orientation.w = 1.0;
       mkr.scale.x = 0.05; // shaft diameter
       mkr.scale.y = 0.15; // head diameter
       mkr.color = color;
-      geometry_msgs::Point pnt;
+      geometry_msgs::msg::Point pnt;
       mkr.points.push_back(pnt);
       pnt.x = vec.x();
       pnt.y = vec.y();
@@ -770,17 +781,17 @@ namespace difec_ron
     //}
 
     /* heading_vis() method //{ */
-    visualization_msgs::Marker heading_vis(const double hdg, const ros::Time& time, const std_msgs::ColorRGBA& color) const
+    Marker heading_vis(const double hdg, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color) const
     {
-      visualization_msgs::Marker mkr;
+      Marker mkr;
       mkr.header.frame_id = m_uav_frame_id;
       mkr.header.stamp = time;
-      mkr.type = visualization_msgs::Marker::ARROW;
+      mkr.type = Marker::ARROW;
       mkr.pose.orientation.w = 1.0;
       mkr.scale.x = 0.05; // shaft diameter
       mkr.scale.y = 0.15; // head diameter
       mkr.color = color;
-      geometry_msgs::Point pnt;
+      geometry_msgs::msg::Point pnt;
       mkr.points.push_back(pnt);
       pnt.z = hdg;
       mkr.points.push_back(pnt);
@@ -789,9 +800,9 @@ namespace difec_ron
     //}
 
     /* formation_vis() method //{ */
-    visualization_msgs::MarkerArray formation_vis(const std::vector<agent_t>& formation, const ros::Time& time) const
+    MarkerArray formation_vis(const std::vector<agent_t>& formation, const rclcpp::Time& time) const
     {
-      visualization_msgs::MarkerArray ret;
+      MarkerArray ret;
       if (formation.empty())
         return ret;
 
@@ -799,14 +810,14 @@ namespace difec_ron
 
       for (const auto& agent : formation)
       {
-        visualization_msgs::Marker arrow;
+        Marker arrow;
         
         arrow.id = agent.id;
         arrow.ns = agent.uav_name;
         arrow.header.frame_id = m_uav_frame_id;
         arrow.header.stamp = time;
         arrow.frame_locked = true;
-        arrow.type = visualization_msgs::Marker::ARROW;
+        arrow.type = Marker::ARROW;
         arrow.pose.orientation.w = 1.0;
         arrow.scale.x = 0.05; // shaft diameter
         arrow.scale.y = 0.15; // head diameter
@@ -826,13 +837,13 @@ namespace difec_ron
       //}
 
       /* lines //{ */
-      visualization_msgs::Marker lines;
+      Marker lines;
       lines.id = -1;
       lines.ns = "formation";
       lines.header.frame_id = m_uav_frame_id;
       lines.header.stamp = time;
       lines.frame_locked = true;
-      lines.type = visualization_msgs::Marker::LINE_STRIP;
+      lines.type = Marker::LINE_STRIP;
       lines.pose.orientation.w = 1.0;
       lines.scale.x = 0.03; // line segment width
       lines.color.r = 1.0;
@@ -861,15 +872,15 @@ namespace difec_ron
     }
 
     /* heading_uncertainty_vis() method //{ */
-    visualization_msgs::Marker heading_uncertainty_vis(const vec3_t& mean, const double sig, const ros::Time& time, const std_msgs::ColorRGBA& color)
+    Marker heading_uncertainty_vis(const vec3_t& mean, const double sig, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
     {
-      visualization_msgs::Marker mkr;
+      Marker mkr;
       mkr.header.frame_id = m_uav_frame_id;
       mkr.header.stamp = time;
-      mkr.type = visualization_msgs::Marker::LINE_LIST;
+      mkr.type = Marker::LINE_LIST;
       mkr.pose.orientation.w = 1.0;
       mkr.scale.x = 0.05; // line width
-      std_msgs::ColorRGBA col = color;
+      std_msgs::msg::ColorRGBA col = color;
     
       const double r = mean.head<2>().norm();
       const double ang_center = std::atan2(mean.y(), mean.x());
@@ -884,7 +895,7 @@ namespace difec_ron
         const double ang1 = ang - ang_step/2.0;
         const double ang2 = ang + ang_step/2.0;
         const double intensity = normal_pdf(ang, ang_center, sig)/pdf_norm;
-        geometry_msgs::Point pnt;
+        geometry_msgs::msg::Point pnt;
     
         pnt.x = r*std::cos(ang1);
         pnt.y = r*std::sin(ang1);
@@ -943,12 +954,12 @@ namespace difec_ron
     }
 
     /* covariance_vis() method //{ */
-    visualization_msgs::Marker covariance_vis(const vec3_t& mean, const mat3_t& cov, const ros::Time& time, const std_msgs::ColorRGBA& color)
+    Marker covariance_vis(const vec3_t& mean, const mat3_t& cov, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
     {
-      visualization_msgs::Marker mkr;
+      Marker mkr;
       mkr.header.frame_id = m_uav_frame_id;
       mkr.header.stamp = time;
-      mkr.type = visualization_msgs::Marker::SPHERE;
+      mkr.type = Marker::SPHERE;
       mkr.color = color;
       mkr.color.a = 0.2;
     
@@ -956,7 +967,7 @@ namespace difec_ron
       // check success of the solver
       if (esol.info() != Eigen::Success)
       {
-        ROS_WARN_THROTTLE(1, "Failed to compute eigen vectors/values for position. Is the covariance matrix correct?");
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Failed to compute eigen vectors/values for position. Is the covariance matrix correct?");
         return mkr;
       }
 
@@ -981,33 +992,14 @@ namespace difec_ron
     // |                  Miscellaneous functions                   |
     // --------------------------------------------------------------
 
-    /* to_string() method //{ */
-    std::string to_string(XmlRpc::XmlRpcValue::Type type) const
-    {
-      switch (type)
-      {
-        case XmlRpc::XmlRpcValue::Type::TypeInvalid: return "TypeInvalid";
-        case XmlRpc::XmlRpcValue::Type::TypeBoolean: return "TypeBoolean";
-        case XmlRpc::XmlRpcValue::Type::TypeInt: return "TypeInt";
-        case XmlRpc::XmlRpcValue::Type::TypeDouble: return "TypeDouble";
-        case XmlRpc::XmlRpcValue::Type::TypeString: return "TypeString";
-        case XmlRpc::XmlRpcValue::Type::TypeDateTime: return "TypeDateTime";
-        case XmlRpc::XmlRpcValue::Type::TypeBase64: return "TypeBase64";
-        case XmlRpc::XmlRpcValue::Type::TypeArray: return "TypeArray";
-        case XmlRpc::XmlRpcValue::Type::TypeStruct: return "TypeStruct";
-      }
-      return "TypeUnknown";
-    }
-    //}
-
     /* load_formation() method //{ */
     std::optional<std::vector<agent_t>> load_formation(const std::string& this_uav_name, const std::string& filename)
     {
-      ROS_INFO_STREAM("[FormationControl]: Parsing formation from file '" << filename << "'."); 
+      RCLCPP_INFO_STREAM(get_logger(), "[FormationControl]: Parsing formation from file '" << filename << "'."); 
       std::ifstream fs(filename);
       if (!fs.is_open())
       {
-        ROS_ERROR_STREAM("[FormationControl]: Couldn't open the formation file!");
+        RCLCPP_ERROR_STREAM(get_logger(), "[FormationControl]: Couldn't open the formation file!");
         return std::nullopt;
       }
       // ignore the first line that only contains the csv columns description
@@ -1028,15 +1020,16 @@ namespace difec_ron
         std::vector<std::string> st;
         boost::split(st, line, boost::is_any_of(",;"), boost::token_compress_on);
 
-        if (st.size() < 5)
+        if (st.size() != 6)
         {
-          ROS_WARN_STREAM("[FormationControl]: Read line with a wrong number of elements: " << st.size() << " (expected exactly 5). The line: '" << line << "'."); 
+          RCLCPP_WARN_STREAM(get_logger(), "[FormationControl]: Read line with a wrong number of elements: " << st.size() << " (expected exactly 6). The line: '" << line << "'."); 
+          all_ok = false;
           continue;
         }
 
         size_t it = 0;
         const std::string uav_name = st.at(it++);
-        ROS_INFO_STREAM("[FormationControl]: Loading formation data for UAV " << uav_name);
+        RCLCPP_INFO_STREAM(get_logger(), "[FormationControl]: Loading formation data for UAV " << uav_name);
         try
         {
           // try to parse the expected values
@@ -1052,7 +1045,7 @@ namespace difec_ron
         }
         catch (const std::exception& e)
         {
-          ROS_WARN_STREAM("[FormationControl]: Couldn't load all necessary formation information about UAV " << uav_name << ", ignoring. Expected fields:\nuav_name (string), uvdar_id (int), position_x (double), position_y (double), position_z (double), heading (double)\nThe line:\n'" << line << "'.");
+          RCLCPP_WARN_STREAM(get_logger(), "[FormationControl]: Couldn't load all necessary formation information about UAV " << uav_name << ", ignoring. Expected fields:\nuav_name (string), uvdar_id (int), position_x (double), position_y (double), position_z (double), heading (double)\nThe line:\n'" << line << "'.");
           all_ok = false;
           continue;
         }
@@ -1062,11 +1055,10 @@ namespace difec_ron
       const auto this_agent_it = std::find_if(std::begin(formation), std::end(formation), [&this_uav_name](const auto& agent){return agent.uav_name == this_uav_name;});
       if (this_agent_it == std::end(formation))
       {
-        ROS_ERROR_STREAM("[FormationControl]: The current UAV " << this_uav_name << " not found in the specified formation!");
+        RCLCPP_ERROR_STREAM(get_logger(), "[FormationControl]: The current UAV " << this_uav_name << " not found in the specified formation!");
         return std::nullopt;
       }
       const agent_t& this_agent = *this_agent_it;
-      m_uvdar_id = this_agent.id;
       const pose_t this_pose = this_agent.desired_relative_pose;
 
       // now recalculate the agent poses to be relative to the current UAV
@@ -1084,102 +1076,44 @@ namespace difec_ron
     }
     //}
 
-    /* print_formation() method //{ */
-    void print_formation(const std::vector<agent_t>& m_formation) const
-    {
-      for (const auto& agent : m_formation)
-      {
-        std::cout << "\t" << agent.uav_name << " (ID" << agent.id << ")\n";
-        std::cout << "\t\tposition: " << agent.desired_relative_pose.p.transpose() << ", heading: " << agent.desired_relative_pose.psi << "\n";
-      }
-    }
-    //}
+    boost::circular_buffer<double> m_period_buffer{50};
+    std::optional<rclcpp::Time> m_prev_action_time;
+    std::optional<VelocityReference> m_last_vel_out;
 
-    /* dynparam_callback() method //{ */
-    void dynparam_callback(difec_ron::FormationControlParamsConfig& new_config, uint32_t level)
-    {
-      // signals that the formation filename was changed
-      if (level == 8 && new_config.formation__update)
-      {
-        std::scoped_lock lck(m_mutex);
-        const auto formation_opt = load_formation(m_uav_name, new_config.formation__filename);
-        // CHECK LOADING STATUS
-        if (!formation_opt.has_value())
-          NODELET_ERROR("Failed to load the new formation! Ignoring.");
-        else
-          m_formation = formation_opt.value();
+    std_msgs::msg::ColorRGBA m_vis_u_color, m_vis_p1_color, m_vis_pmd_color, m_vis_p2_color, m_vis_pmdR_color;
+    std_msgs::msg::ColorRGBA m_vis_omega_color, m_vis_psidc_color, m_vis_psidm_color;
+    std_msgs::msg::ColorRGBA m_vis_psi_bearing_r_color, m_vis_psi_bearing_o_color;
 
-        m_pub_vis_formation.publish(formation_vis(m_formation, ros::Time::now()));
-      }
-    }
-    //}
+    tf2_ros::Buffer m_tf_buffer;
+    tf2_ros::TransformListener m_tf_listener;
+    rclcpp::Subscription<Detections>::SharedPtr m_detections;
+    rclcpp::Publisher<MarkerArray>::SharedPtr m_pub_vis_formation, m_pub_vis_p_cs, m_pub_vis_psi_cs, m_pub_vis_p_c1s;
+    rclcpp::Publisher<Marker>::SharedPtr m_pub_vis_u, m_pub_vis_omega;
+    rclcpp::Publisher<VelocityReference>::SharedPtr m_pub_vel_ref;
+    rclcpp::TimerBase::SharedPtr m_tim_vel_cmd;
+    OnSetParametersCallbackHandle::SharedPtr m_parameter_callback;
+    PostSetParametersCallbackHandle::SharedPtr m_parameter_update;
 
-  private:
-
-    std::mutex m_mutex;
-    std::thread m_main_thread;
-    uint64_t m_uvdar_id;
-    boost::circular_buffer<double> m_period_buffer;
-    std_msgs::ColorRGBA m_vis_u_color;
-    std_msgs::ColorRGBA m_vis_p1_color;
-    std_msgs::ColorRGBA m_vis_pmd_color;
-    std_msgs::ColorRGBA m_vis_p2_color;
-    std_msgs::ColorRGBA m_vis_pmdR_color;
-
-    std_msgs::ColorRGBA m_vis_omega_color;
-    std_msgs::ColorRGBA  m_vis_psidc_color;
-    std_msgs::ColorRGBA  m_vis_psidm_color;
-    std_msgs::ColorRGBA  m_vis_psi_bearing_r_color;
-    std_msgs::ColorRGBA  m_vis_psi_bearing_o_color;
-
-    std::mutex m_last_vel_out_mtx;
-    bool m_last_vel_out_set = false;
-    mrs_msgs::VelocityReferenceStamped m_last_vel_out;
-
-  private:
-    // --------------------------------------------------------------
-    // |                ROS-related member variables                |
-    // --------------------------------------------------------------
-
-    /* ROS related variables (subscribers, timers etc.) //{ */
-    std::string m_node_name;
-
-    mrs_lib::Transformer m_transformer;
-    std::unique_ptr<drmgr_t> m_drmgr_ptr;
-    mrs_lib::SubscribeHandler<mrs_msgs::PoseWithCovarianceArrayStamped> m_sh_detections;
-
-    ros::Publisher m_pub_vis_formation;
-    ros::Publisher m_pub_vis_p_cs;
-    ros::Publisher m_pub_vis_psi_cs;
-    ros::Publisher m_pub_vis_p_c1s;
-    ros::Publisher m_pub_vis_u;
-    ros::Publisher m_pub_vis_omega;
-    ros::Publisher m_pub_vel_ref;
-
-    ros::Timer m_tim_vel_cmd;
-    ros::Timer m_tim_pub_dynrec;
-
-    //}
-
-  private:
-    // --------------------------------------------------------------
-    // |                 Parameters, loaded from ROS                |
-    // --------------------------------------------------------------
-
-    /* Parameters, loaded from ROS //{ */
-
-    std::string m_uav_name;
-    std::string m_world_frame_id;
-    std::string m_uav_frame_id;
-    ros::Duration m_transform_lookup_timeout;
-    double m_throttle_period;
-
+    std::string m_uav_name, m_world_frame_id, m_uav_frame_id;
+    bool m_compensate_detection_motion;
+    rclcpp::Duration m_transform_lookup_timeout{0, 0};
     std::vector<agent_t> m_formation;
+  };
+}
 
-    //}
-
-  };  // class FormationControl
-};    // namespace difec_ron
-
-#include <pluginlib/class_list_macros.h>
-PLUGINLIB_EXPORT_CLASS(difec_ron::FormationControl, nodelet::Nodelet)
+int main(int argc, char** argv)
+{
+  rclcpp::init(argc, argv);
+  try
+  {
+    rclcpp::spin(std::make_shared<difec_ron::FormationControl>());
+  }
+  catch (const std::exception& error)
+  {
+    RCLCPP_FATAL(rclcpp::get_logger("formation_control"), "%s", error.what());
+    rclcpp::shutdown();
+    return 1;
+  }
+  rclcpp::shutdown();
+  return 0;
+}
