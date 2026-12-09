@@ -21,6 +21,11 @@ data/
 # python cache
 *.pyc
 
+# .vscode
+.vscode/
+
+
+
 # tmuxinator cache
 .tmuxinator.yml
 
