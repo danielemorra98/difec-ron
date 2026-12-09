@@ -10,7 +10,10 @@ find_package(visualization_msgs REQUIRED)
 find_package(mrs_msgs REQUIRED)
 find_package(mrs_lib REQUIRED)
 
-add_executable(formation_control src/formation_control.cpp)
+add_executable(formation_control
+  src/formation_config.cpp
+  src/formation_control.cpp
+  src/formation_visualization.cpp)
 target_compile_features(formation_control PRIVATE cxx_std_17)
 target_link_libraries(formation_control Eigen3::Eigen)
 ament_target_dependencies(formation_control rclcpp tf2_eigen tf2_ros visualization_msgs mrs_msgs mrs_lib)

@@ -7,10 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <optional>
 
-#include <boost/algorithm/string.hpp>
 #include <boost/circular_buffer.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
@@ -24,6 +22,9 @@
 #include <mrs_lib/geometry/misc.h>
 #include <mrs_lib/math.h>
 #include <mrs_lib/utils.h>
+
+#include "formation_config.hpp"
+#include "formation_visualization.hpp"
 
 namespace difec_ron
 {
@@ -53,19 +54,6 @@ namespace difec_ron
       double sig; // heading uncertainty standard deviation
     };
     
-    struct pose_t
-    {
-      vec3_t p; // position
-      rads_t psi; // heading
-    };
-    
-    struct agent_t
-    {
-      uint64_t id; // ID of this agent
-      std::string uav_name;
-      pose_t desired_relative_pose; // the desired pose in the formation relative to the current agent
-    };
-
     struct agent_meas_t
     {
       agent_t formation;
@@ -108,7 +96,7 @@ namespace difec_ron
       declare_parameter("constraints.u", 5.0, range(0.0, 10.0));
       declare_parameter("constraints.omega", 1.5, range(0.0, 10.0));
       const auto filename = declare_parameter("formation.filename", std::string{});
-      const auto formation = load_formation(m_uav_name, filename);
+      const auto formation = load_formation(m_uav_name, filename, get_logger());
       if (!formation)
         throw std::runtime_error("Could not load formation from " + filename);
       m_formation = *formation;
@@ -133,7 +121,7 @@ namespace difec_ron
           for (const auto& parameter : parameters)
           {
             if (parameter.get_name() == "formation.filename" &&
-                !load_formation(m_uav_name, parameter.as_string()))
+                !load_formation(m_uav_name, parameter.as_string(), get_logger()))
             {
               result.successful = false;
               result.reason = "Could not load formation";
@@ -148,7 +136,7 @@ namespace difec_ron
           {
             if (parameter.get_name() == "formation.filename")
             {
-              if (auto updated = load_formation(m_uav_name, parameter.as_string()))
+              if (auto updated = load_formation(m_uav_name, parameter.as_string(), get_logger()))
               {
                 m_formation = std::move(*updated);
                 m_last_vel_out.reset();
@@ -359,8 +347,8 @@ namespace difec_ron
       RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Constrained action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
 
       m_pub_vis_formation->publish(formation_vis(m_formation, this->now()));
-      m_pub_vis_u->publish(vector_vis(u, now, m_vis_u_color));
-      m_pub_vis_omega->publish(heading_vis(omega, now, m_vis_omega_color));
+      m_pub_vis_u->publish(visualization::vector_vis(m_uav_frame_id, u, now, m_vis_u_color));
+      m_pub_vis_omega->publish(visualization::heading_vis(m_uav_frame_id, omega, now, m_vis_omega_color));
       if (vis.visualize)
       {
         m_pub_vis_p_cs->publish(vis.p_cs);
@@ -460,19 +448,19 @@ namespace difec_ron
         {
           // Positional components
           {
-            Marker p_c1d_vis = vector_vis(p_c1 - d.p, now, m_vis_p1_color);
+            Marker p_c1d_vis = visualization::vector_vis(m_uav_frame_id, p_c1 - d.p, now, m_vis_p1_color);
             p_c1d_vis.id = 4*meas.detected.id;
             p_c1d_vis.ns = "p^c1 - p^d";
             
-            Marker p_md_vis = vector_vis(p_md, now, m_vis_pmd_color);
+            Marker p_md_vis = visualization::vector_vis(m_uav_frame_id, p_md, now, m_vis_pmd_color);
             p_md_vis.id = 4*meas.detected.id + 1;
             p_md_vis.ns = "p^m - p^d";
             
-            Marker p_c2dR_vis = vector_vis(p_c2 - p_dRp, now, m_vis_p2_color);
+            Marker p_c2dR_vis = visualization::vector_vis(m_uav_frame_id, p_c2 - p_dRp, now, m_vis_p2_color);
             p_c2dR_vis.id = 4*meas.detected.id + 2;
             p_c2dR_vis.ns = "p^c2 - p^dR'";
             
-            Marker p_mdR_vis = vector_vis(p_mdRp, now, m_vis_pmdR_color);
+            Marker p_mdR_vis = visualization::vector_vis(m_uav_frame_id, p_mdRp, now, m_vis_pmdR_color);
             p_mdR_vis.id = 4*meas.detected.id + 3;
             p_mdR_vis.ns = "p^m - p^dR'";
             
@@ -484,19 +472,19 @@ namespace difec_ron
     
           // Rotational components
           {
-            Marker psi_cd_vis = heading_vis(2*(psi_c - d.psi), now, m_vis_psidc_color);
+            Marker psi_cd_vis = visualization::heading_vis(m_uav_frame_id, 2*(psi_c - d.psi), now, m_vis_psidc_color);
             psi_cd_vis.id = 4*meas.detected.id + 1;
             psi_cd_vis.ns = "2*(psi^c - psi^d)";
             
-            Marker psi_cm_vis = heading_vis(2*(m.psi - d.psi), now, m_vis_psidm_color);
+            Marker psi_cm_vis = visualization::heading_vis(m_uav_frame_id, 2*(m.psi - d.psi), now, m_vis_psidm_color);
             psi_cm_vis.id = 4*meas.detected.id + 2;
             psi_cm_vis.ns = "2*(psi^m - psi^d)";
             
-            Marker psi_bearing_restrained_vis = heading_vis(tmp1, now, m_vis_psi_bearing_r_color);
+            Marker psi_bearing_restrained_vis = visualization::heading_vis(m_uav_frame_id, tmp1, now, m_vis_psi_bearing_r_color);
             psi_bearing_restrained_vis.id = 4*meas.detected.id + 3;
             psi_bearing_restrained_vis.ns = "p^d'*S'*p^c3";
             
-            Marker psi_bearing_orig_vis = heading_vis(tmp2, now, m_vis_psi_bearing_o_color);
+            Marker psi_bearing_orig_vis = visualization::heading_vis(m_uav_frame_id, tmp2, now, m_vis_psi_bearing_o_color);
             psi_bearing_orig_vis.id = 4*meas.detected.id + 4;
             psi_bearing_orig_vis.ns = "p^d'*S'*p^m";
             
@@ -508,35 +496,39 @@ namespace difec_ron
 
           // construction of p_c2
           {
-            Marker p_dR_vis = vector_vis(p_dR, now, m_vis_p1_color);
+            Marker p_dR_vis = visualization::vector_vis(m_uav_frame_id, p_dR, now, m_vis_p1_color);
             p_dR_vis.id = 8*meas.detected.id;
             p_dR_vis.ns = "p^dR";
             
-            Marker p_dRp_vis = vector_vis(p_dRp, now, m_vis_p1_color);
+            Marker p_dRp_vis = visualization::vector_vis(m_uav_frame_id, p_dRp, now, m_vis_p1_color);
             p_dRp_vis.id = 8*meas.detected.id + 1;
             p_dRp_vis.ns = "p^dR'";
             
-            Marker p_m_vis = vector_vis(m.p, now, m_vis_p1_color);
+            Marker p_m_vis = visualization::vector_vis(m_uav_frame_id, m.p, now, m_vis_p1_color);
             p_m_vis.id = 8*meas.detected.id + 2;
             p_m_vis.ns = "p^m";
             
-            Marker p_sig_vis = heading_uncertainty_vis(p_dR, m.sig, now, m_vis_pmdR_color);
+            Marker p_sig_vis = visualization::heading_uncertainty_vis(
+              m_uav_frame_id, p_dR, m.sig, now, m_vis_pmdR_color);
             p_sig_vis.id = 8*meas.detected.id + 3;
             p_sig_vis.ns = "sig_m";
             
-            Marker p_Ct_vis = covariance_vis(p_dRp, C_t, now, m_vis_psidc_color);
+            Marker p_Ct_vis = visualization::covariance_vis(
+              m_uav_frame_id, p_dRp, C_t, now, m_vis_psidc_color, get_logger(), *get_clock());
             p_Ct_vis.id = 8*meas.detected.id + 4;
             p_Ct_vis.ns = "C_t";
             
-            Marker p_Cm_vis = covariance_vis(m.p, m.C, now, m_vis_psidc_color);
+            Marker p_Cm_vis = visualization::covariance_vis(
+              m_uav_frame_id, m.p, m.C, now, m_vis_psidc_color, get_logger(), *get_clock());
             p_Cm_vis.id = 8*meas.detected.id + 5;
             p_Cm_vis.ns = "C_m";
             
-            Marker p_Cc_vis = covariance_vis(m.p, C_c, now, m_vis_psidm_color);
+            Marker p_Cc_vis = visualization::covariance_vis(
+              m_uav_frame_id, m.p, C_c, now, m_vis_psidm_color, get_logger(), *get_clock());
             p_Cc_vis.id = 8*meas.detected.id + 6;
             p_Cc_vis.ns = "C_c";
             
-            Marker p_c2_vis = vector_vis(p_c2, now, m_vis_p2_color);
+            Marker p_c2_vis = visualization::vector_vis(m_uav_frame_id, p_c2, now, m_vis_p2_color);
             p_c2_vis.id = 8*meas.detected.id + 7;
             p_c2_vis.ns = "p^c2";
             
@@ -614,11 +606,11 @@ namespace difec_ron
         if (vis.visualize)
         {
           // Positional components
-          Marker u_1_vis = vector_vis(u_1, now, m_vis_p1_color);
+          Marker u_1_vis = visualization::vector_vis(m_uav_frame_id, u_1, now, m_vis_p1_color);
           u_1_vis.id = 4*meas.detected.id;
           u_1_vis.ns = "u1";
     
-          Marker u_2_vis = vector_vis(u_2, now, m_vis_pmd_color);
+          Marker u_2_vis = visualization::vector_vis(m_uav_frame_id, u_2, now, m_vis_pmd_color);
           u_2_vis.id = 4*meas.detected.id + 1;
           u_2_vis.ns = "u2";
     
@@ -626,11 +618,11 @@ namespace difec_ron
           vis.p_cs.markers.push_back(u_2_vis);
     
           // Rotational components
-          Marker psi1_vis = heading_vis(psi_1.value(), now, m_vis_psidc_color);
+          Marker psi1_vis = visualization::heading_vis(m_uav_frame_id, psi_1.value(), now, m_vis_psidc_color);
           psi1_vis.id = 4*meas.detected.id + 2;
           psi1_vis.ns = "psi1";
     
-          Marker psi2_vis = heading_vis(2*psi_1.value(), now, m_vis_psidm_color);
+          Marker psi2_vis = visualization::heading_vis(m_uav_frame_id, 2*psi_1.value(), now, m_vis_psidm_color);
           psi2_vis.id = 4*meas.detected.id + 3;
           psi2_vis.ns = "psi2";
     
@@ -759,46 +751,6 @@ namespace difec_ron
     // |                  Visualization functions                   |
     // --------------------------------------------------------------
 
-    /* vector_vis() method //{ */
-    Marker vector_vis(const vec3_t& vec, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color) const
-    {
-      Marker mkr;
-      mkr.header.frame_id = m_uav_frame_id;
-      mkr.header.stamp = time;
-      mkr.type = Marker::ARROW;
-      mkr.pose.orientation.w = 1.0;
-      mkr.scale.x = 0.05; // shaft diameter
-      mkr.scale.y = 0.15; // head diameter
-      mkr.color = color;
-      geometry_msgs::msg::Point pnt;
-      mkr.points.push_back(pnt);
-      pnt.x = vec.x();
-      pnt.y = vec.y();
-      pnt.z = vec.z();
-      mkr.points.push_back(pnt);
-      return mkr;
-    }
-    //}
-
-    /* heading_vis() method //{ */
-    Marker heading_vis(const double hdg, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color) const
-    {
-      Marker mkr;
-      mkr.header.frame_id = m_uav_frame_id;
-      mkr.header.stamp = time;
-      mkr.type = Marker::ARROW;
-      mkr.pose.orientation.w = 1.0;
-      mkr.scale.x = 0.05; // shaft diameter
-      mkr.scale.y = 0.15; // head diameter
-      mkr.color = color;
-      geometry_msgs::msg::Point pnt;
-      mkr.points.push_back(pnt);
-      pnt.z = hdg;
-      mkr.points.push_back(pnt);
-      return mkr;
-    }
-    //}
-
     /* formation_vis() method //{ */
     MarkerArray formation_vis(const std::vector<agent_t>& formation, const rclcpp::Time& time) const
     {
@@ -860,219 +812,6 @@ namespace difec_ron
       //}
 
       return ret;
-    }
-    //}
-
-    template <typename T>
-    T normal_pdf(const T x, const T mu, const T sig)
-    {
-      static const T inv_sqrt_2pi = 0.3989422804014327;
-      const T a = (x - mu) / sig;
-      return inv_sqrt_2pi / sig * std::exp(-T(0.5) * a * a);
-    }
-
-    /* heading_uncertainty_vis() method //{ */
-    Marker heading_uncertainty_vis(const vec3_t& mean, const double sig, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
-    {
-      Marker mkr;
-      mkr.header.frame_id = m_uav_frame_id;
-      mkr.header.stamp = time;
-      mkr.type = Marker::LINE_LIST;
-      mkr.pose.orientation.w = 1.0;
-      mkr.scale.x = 0.05; // line width
-      std_msgs::msg::ColorRGBA col = color;
-    
-      const double r = mean.head<2>().norm();
-      const double ang_center = std::atan2(mean.y(), mean.x());
-      const double pdf_norm = normal_pdf(0.0, 0.0, sig);
-    
-      constexpr int N = 10;
-      const double ang_hrange = 3*sig;
-      const double ang_step = ang_hrange/N;
-      for (int it = -N; it < N; it++)
-      {
-        const double ang = it*ang_step + ang_center;
-        const double ang1 = ang - ang_step/2.0;
-        const double ang2 = ang + ang_step/2.0;
-        const double intensity = normal_pdf(ang, ang_center, sig)/pdf_norm;
-        geometry_msgs::msg::Point pnt;
-    
-        pnt.x = r*std::cos(ang1);
-        pnt.y = r*std::sin(ang1);
-        pnt.z = mean.z();
-        mkr.points.push_back(pnt);
-        col.a = intensity;
-        mkr.colors.push_back(col);
-    
-        pnt.x = r*std::cos(ang2);
-        pnt.y = r*std::sin(ang2);
-        pnt.z = mean.z();
-        mkr.points.push_back(pnt);
-        col.a = intensity;
-        mkr.colors.push_back(col);
-    
-        pnt.x = r*std::cos(ang1);
-        pnt.y = r*std::sin(ang1);
-        pnt.z = mean.z() + normal_pdf(ang1, ang_center, sig)/pdf_norm;
-        mkr.points.push_back(pnt);
-        col.a = intensity;
-        mkr.colors.push_back(col);
-    
-        pnt.x = r*std::cos(ang2);
-        pnt.y = r*std::sin(ang2);
-        pnt.z = mean.z() + normal_pdf(ang2, ang_center, sig)/pdf_norm;
-        mkr.points.push_back(pnt);
-        col.a = intensity;
-        mkr.colors.push_back(col);
-      }
-
-      return mkr;
-    }
-    //}
-
-    // Local function to force the axis to be right handed for 3D.
-    // Taken from https://github.com/ros-visualization/rviz/blob/1f622b8c95b8e188841b5505db2f97394d3e9c6c/src/rviz/default_plugin/covariance_visual.cpp#L100
-    std::pair<vec3_t, mat3_t> make_right_handed(const vec3_t& eigenvalues, const mat3_t& eigenvectors)
-    {
-      // Note that sorting of eigenvalues may end up with left-hand coordinate system.
-      // So here we correctly sort it so that it does end up being right-handed and normalised.
-      const vec3_t c0 = eigenvectors.col(0).normalized();
-      const vec3_t c1 = eigenvectors.col(1).normalized();
-      const vec3_t c2 = eigenvectors.col(2).normalized();
-      const vec3_t cc = c0.cross(c1);
-      if (cc.dot(c2) < 0)
-      {
-        const mat3_t rh_evecs( (mat3_t() << c1, c0, c2).finished() );
-        const vec3_t rh_evals(eigenvalues.y(), eigenvalues.x(), eigenvalues.z());
-        return {rh_evals, rh_evecs};
-      }
-      else
-      {
-        const mat3_t rh_evecs( (mat3_t() << c0, c1, c2).finished() );
-        return {eigenvalues, rh_evecs};
-      }
-    }
-
-    /* covariance_vis() method //{ */
-    Marker covariance_vis(const vec3_t& mean, const mat3_t& cov, const rclcpp::Time& time, const std_msgs::msg::ColorRGBA& color)
-    {
-      Marker mkr;
-      mkr.header.frame_id = m_uav_frame_id;
-      mkr.header.stamp = time;
-      mkr.type = Marker::SPHERE;
-      mkr.color = color;
-      mkr.color.a = 0.2;
-    
-      Eigen::SelfAdjointEigenSolver<mat3_t> esol(cov);
-      // check success of the solver
-      if (esol.info() != Eigen::Success)
-      {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Failed to compute eigen vectors/values for position. Is the covariance matrix correct?");
-        return mkr;
-      }
-
-      const vec3_t evals_raw = esol.eigenvalues();
-      const mat3_t evecs_raw = esol.eigenvectors();
-      const auto [evals, evecs] = make_right_handed(evals_raw, evecs_raw);
-
-      const quat_t rot(evecs);
-      mkr.pose.position = mrs_lib::geometry::fromEigen(mean);
-      mkr.pose.orientation = mrs_lib::geometry::fromEigen(rot);
-      // according to the Rviz implementation, this should be doubled for some reason...
-      // https://github.com/ros-visualization/rviz/blob/1f622b8c95b8e188841b5505db2f97394d3e9c6c/src/rviz/default_plugin/covariance_visual.cpp#L133
-      mkr.scale.x = 2.0 * std::sqrt(evals.x());
-      mkr.scale.y = 2.0 * std::sqrt(evals.y());
-      mkr.scale.z = 2.0 * std::sqrt(evals.z());
-
-      return mkr;
-    }
-    //}
-
-    // --------------------------------------------------------------
-    // |                  Miscellaneous functions                   |
-    // --------------------------------------------------------------
-
-    /* load_formation() method //{ */
-    std::optional<std::vector<agent_t>> load_formation(const std::string& this_uav_name, const std::string& filename)
-    {
-      RCLCPP_INFO_STREAM(get_logger(), "[FormationControl]: Parsing formation from file '" << filename << "'."); 
-      std::ifstream fs(filename);
-      if (!fs.is_open())
-      {
-        RCLCPP_ERROR_STREAM(get_logger(), "[FormationControl]: Couldn't open the formation file!");
-        return std::nullopt;
-      }
-      // ignore the first line that only contains the csv columns description
-      std::string line;
-      std::getline(fs, line);
-
-      bool all_ok = true;
-      std::vector<agent_t> formation;
-      while (std::getline(fs, line))
-      {
-        // Ignore empty lines
-        if (line.empty())
-          continue;
-
-        // Tokenize the line
-        boost::trim(line);
-        /* const std::vector<std::string> st = split(line, ' '); */
-        std::vector<std::string> st;
-        boost::split(st, line, boost::is_any_of(",;"), boost::token_compress_on);
-
-        if (st.size() != 6)
-        {
-          RCLCPP_WARN_STREAM(get_logger(), "[FormationControl]: Read line with a wrong number of elements: " << st.size() << " (expected exactly 6). The line: '" << line << "'."); 
-          all_ok = false;
-          continue;
-        }
-
-        size_t it = 0;
-        const std::string uav_name = st.at(it++);
-        RCLCPP_INFO_STREAM(get_logger(), "[FormationControl]: Loading formation data for UAV " << uav_name);
-        try
-        {
-          // try to parse the expected values
-          const uint64_t id = std::stoul(st.at(it++));
-          const std::array<double, 3> coords = {std::stod(st.at(it++)), std::stod(st.at(it++)), std::stod(st.at(it++))};
-          const rads_t heading = std::stod(st.at(it++));
-
-          // create the agent and add it to the formation
-          const vec3_t position(coords[0], coords[1], coords[2]);
-          const pose_t agent_pose = {position, heading};
-          const agent_t agent = {id, uav_name, agent_pose};
-          formation.emplace_back(agent);
-        }
-        catch (const std::exception& e)
-        {
-          RCLCPP_WARN_STREAM(get_logger(), "[FormationControl]: Couldn't load all necessary formation information about UAV " << uav_name << ", ignoring. Expected fields:\nuav_name (string), uvdar_id (int), position_x (double), position_y (double), position_z (double), heading (double)\nThe line:\n'" << line << "'.");
-          all_ok = false;
-          continue;
-        }
-      }
-
-      // find this UAV in the formation specification
-      const auto this_agent_it = std::find_if(std::begin(formation), std::end(formation), [&this_uav_name](const auto& agent){return agent.uav_name == this_uav_name;});
-      if (this_agent_it == std::end(formation))
-      {
-        RCLCPP_ERROR_STREAM(get_logger(), "[FormationControl]: The current UAV " << this_uav_name << " not found in the specified formation!");
-        return std::nullopt;
-      }
-      const agent_t& this_agent = *this_agent_it;
-      const pose_t this_pose = this_agent.desired_relative_pose;
-
-      // now recalculate the agent poses to be relative to the current UAV
-      const mat3_t rot( anax_t(-this_pose.psi.value(), vec3_t::UnitZ()) );
-      for (auto& agent : formation)
-      {
-        agent.desired_relative_pose.p = rot*(agent.desired_relative_pose.p - this_pose.p);
-        agent.desired_relative_pose.psi = agent.desired_relative_pose.psi - this_pose.psi;
-      }
-    
-      if (all_ok)
-        return formation;
-      else
-        return std::nullopt;
     }
     //}
 
