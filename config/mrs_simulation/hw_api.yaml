@@ -1,0 +1,4 @@
+# Avoid a race in the installed MRS diagnostics energy log for simulated batteries.
+plugin:
+  outputs:
+    battery_state: false
