@@ -130,6 +130,38 @@ to keep noisy observations while disabling DIFEC's covariance-aware control term
 
 ## Record and compare a two-phase experiment
 
+The experiment runner accepts `--noise-model uvdar` (default) or
+`--noise-model paper_gaussian`. The latter samples independent Gaussian
+errors with radial standard deviation equal to 10% of range, transverse
+standard deviation equal to 0.03 times range, and relative yaw standard
+deviation of 0.26 rad. The transverse setting uses the small-angle bearing
+approximation in both transverse directions to give the 3D controller a
+full position covariance. It skips range and field of view gates, marker
+loss, and link outages. Odometry synchronization still applies.
+
+Edit `config/paper_gaussian.yaml` in the `uvdar_relative_pose_simulator` package to change the three Gaussian
+sigmas. The range setting is a fraction of true range, and both angle settings
+are in radians. All three are multiplied by `noise_scale` at startup.
+
+To compare the controllers from fresh starts, run the following from the
+sourced workspace after rebuilding both packages:
+
+```bash
+for model in uvdar paper_gaussian; do
+  for mode in difec difec-ron; do
+    /usr/bin/python3 difec-ron/scripts/run_formation_experiment.py \
+      --noise-model "$model" --mode "$mode" --seed 42 --seconds 25 \
+      --output "bags/compare_${model}/42_${mode}" || break 2
+  done
+  /usr/bin/python3 difec-ron/scripts/plot_formation_experiment.py \
+    "bags/compare_${model}" --compare || break
+done
+```
+
+For manual launches, pass `noise_model:=paper_gaussian` to
+`mrs_simulation.launch.py`, or set `DIFEC_NOISE_MODEL=paper_gaussian`
+when invoking `three_drones.sh`.
+
 Build both packages first. From the workspace root, source Jazzy and the
 workspace, then run the experiment script in a regular terminal.
 

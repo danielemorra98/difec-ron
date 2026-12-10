@@ -70,7 +70,7 @@ def make_plots(output, stamps, edges, heading, labels, phases):
     edge_rmse = np.sqrt(np.mean(edges**2, axis=1))
     heading_rmse = np.sqrt(np.mean(heading**2, axis=1))
     metrics = (edge_rmse, heading_rmse)
-    metric_labels = ('Horizontal edge RMSE (m)', 'Relative heading RMSE (°)')
+    metric_labels = ('Instantaneous RMSE deviation (m)', 'Instantaneous RMSE heading (°)')
     colors = ('#2176ae', '#a6532b')
     phase_masks = [(stamps >= phase['start_ns']) & (stamps < phase['end_ns']) for phase in phases]
     for phase, mask in zip(phases, phase_masks):
@@ -140,6 +140,10 @@ def compare_runs(batch, output, final_window):
             raise ValueError(f'Duplicate run for seed {key[0]} and mode {mode}')
         runs[key] = (path.parent, metadata)
 
+    noise_models = {record.get('noise_model', 'uvdar') for _, record in runs.values()}
+    if len(noise_models) > 1:
+        raise ValueError('Use a separate matched batch for each noise model.')
+
     seeds = sorted({seed for seed, _ in runs})
     modes = ('difec', 'difec-ron')
     if not seeds or any((seed, mode) not in runs for seed in seeds for mode in modes):
@@ -193,20 +197,20 @@ def compare_runs(batch, output, final_window):
 
     colors = ('#2176ae', '#a6532b')
     labels = ('DIFEC', 'DIFEC-RON')
-    time_grid = np.linspace(0, duration, max(2, round(duration * 20)), endpoint=False)
     fig, axes = plt.subplots(2, 1, figsize=(9, 6), sharex=True, layout='constrained')
     fig.suptitle(f'Fresh-start formation tracking · {len(seeds)} matched seeds', fontweight='bold')
-    for axis, index, ylabel in zip(axes, (0, 1), ('Horizontal edge RMSE (m)', 'Relative heading RMSE (°)')):
+    for axis, index, ylabel in zip(
+        axes,
+        (0, 1),
+        ('Instantaneous RMSE spacing (m)', 'Instantaneous RMSE relative (°)'),
+    ):
         axis.axvspan(duration - final_window, duration, color='#7a8a99', alpha=0.15)
         for mode, color, label in zip(modes, colors, labels):
-            series = []
-            for time, rmse in curves[mode]:
+            for time, rmse in curves[mode][1:]:
                 axis.plot(time, rmse[index], color=color, alpha=0.22, linewidth=0.9)
-                series.append(np.interp(time_grid, time, rmse[index], left=np.nan, right=np.nan))
-            series = np.array(series)
-            valid = np.any(np.isfinite(series), axis=0)
-            axis.plot(time_grid[valid], np.nanmedian(series[:, valid], axis=0),
-                      color=color, linewidth=2, label=label)
+            time, rmse = curves[mode][0]
+            axis.plot(time, rmse[index], color=color, linewidth=2, zorder=3,
+                      label=f'{label} (seed {seeds[0]})')
         axis.set_ylabel(ylabel)
         axis.grid(axis='y', alpha=0.25)
     axes[0].legend()
@@ -217,7 +221,11 @@ def compare_runs(batch, output, final_window):
     fig, axes = plt.subplots(1, 2, figsize=(8, 4), layout='constrained')
     fig.suptitle(f'Final {final_window:g} simulation seconds · one line per seed', fontweight='bold')
     fields = ('final_edge_rmse_m', 'final_heading_rmse_deg')
-    for axis, field, ylabel in zip(axes, fields, ('Horizontal edge RMSE (m)', 'Relative heading RMSE (°)')):
+    for axis, field, ylabel in zip(
+        axes,
+        fields,
+        ('Final-window RMSE spacing (m)', 'Final-window RMSE relative (°)'),
+    ):
         for seed in seeds:
             values = [row[field] for row in results if row['seed'] == seed]
             axis.plot((0, 1), values, '-o', color='#526777', alpha=0.75)
