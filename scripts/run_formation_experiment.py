@@ -104,7 +104,7 @@ class Experiment(Node):
 
         self.spin_until(hovering, 60, 'all drones to hover at takeoff altitude')
 
-    def fly(self, phases, seconds, modes):
+    def fly(self, phases, seconds, modes, compare_commands=False, overshoot_probability=None):
         self.spin_until(
             lambda: self.sim_ns > 0 and len(self.odometry) == 3 and all(
                 client.service_is_ready() for client in (
@@ -118,6 +118,10 @@ class Experiment(Node):
             15, 'rosbag recorder to subscribe to all three odometry topics',
         )
         self.set_control({'control.use_noise': modes[0][1], 'control.enabled': False})
+        if compare_commands:
+            self.set_control({'control.compare_commands': True})
+        if overshoot_probability is not None:
+            self.set_control({'control.admissible_overshoot_probability': overshoot_probability})
         self.spin_until(
             lambda: all(self.estimation_state.get(uav) == 'READY_FOR_FLIGHT_STATE' for uav in UAVS),
             35, 'all state estimators to be ready for flight',
@@ -177,8 +181,15 @@ def main():
     parser.add_argument('--domain', type=int, default=83, help='Unused local ROS domain for the experiment')
     parser.add_argument('--seconds', type=float, default=10, help='Simulation seconds in each phase')
     parser.add_argument('--mode', choices=MODES, default='sequential')
+    parser.add_argument('--noise-model', choices=('uvdar', 'paper_gaussian'), default='uvdar')
     parser.add_argument('--seed', type=int, default=42, help='UVDAR sensor seed')
+    parser.add_argument('--compare-commands', action='store_true',
+                        help='Log both controllers on each active detection before command limits')
+    parser.add_argument('--overshoot-probability', type=float,
+                        help='Override the DIFEC-RON overshoot probability for this run')
     args = parser.parse_args()
+    if args.overshoot_probability is not None and not 1e-12 <= args.overshoot_probability <= 0.5:
+        parser.error('--overshoot-probability must be between 1e-12 and 0.5')
     if not 0 <= args.seed < 2**63:
         parser.error('--seed must be a nonnegative ROS integer')
     if not math.isfinite(args.seconds) or args.seconds <= 0:
@@ -193,13 +204,15 @@ def main():
     output = (args.output or workspace / 'bags' / session).resolve()
     os.environ.update(ROS_DOMAIN_ID=str(args.domain), RMW_IMPLEMENTATION='rmw_zenoh_cpp',
                       ROS_AUTOMATIC_DISCOVERY_RANGE='SUBNET', DIFEC_WORKSPACE=str(workspace),
-                      DIFEC_SENSOR_SEED=str(args.seed))
+                      DIFEC_SENSOR_SEED=str(args.seed), DIFEC_NOISE_MODEL=args.noise_model)
     rclpy.init()
     experiment = Experiment()
     phases = []
     started = False
     metadata = {'phases': phases, 'ros_domain_id': args.domain, 'phase_duration_s': args.seconds,
-                'status': 'incomplete', 'design': args.mode, 'sensor_seed': args.seed}
+                'status': 'incomplete', 'design': args.mode, 'sensor_seed': args.seed,
+                'noise_model': args.noise_model,
+                'overshoot_probability_override': args.overshoot_probability}
     try:
         probe_end = time.monotonic() + 2
         experiment.spin_until(lambda: time.monotonic() >= probe_end, 4, 'ROS discovery')
@@ -211,6 +224,9 @@ def main():
         share = Path(get_package_share_directory('difec_ron'))
         shutil.copy2(share / 'config' / 'formation.csv', output / 'formation.csv')
         shutil.copytree(share / 'config' / 'mrs_simulation', output / 'mrs_simulation')
+        sensor_share = Path(get_package_share_directory('uvdar_relative_pose_simulator'))
+        shutil.copy2(sensor_share / 'config' / 'paper_gaussian.yaml',
+                     output / 'mrs_simulation' / 'paper_gaussian.yaml')
         shutil.copy2(share / 'launch' / 'mrs_simulation.launch.py', output / 'mrs_simulation.launch.py')
         revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, capture_output=True, text=True)
         if revision.returncode == 0:
@@ -227,7 +243,8 @@ def main():
             )
             started = True
             print(f'Recording to {output}', flush=True)
-            experiment.fly(phases, args.seconds, MODES[args.mode])
+            experiment.fly(phases, args.seconds, MODES[args.mode], args.compare_commands,
+                           args.overshoot_probability)
         metadata['status'] = 'complete'
     except (RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f'Experiment stopped: {error}', flush=True)

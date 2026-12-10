@@ -40,6 +40,7 @@ def generate_launch_description():
         SetEnvironmentVariable('RUN_TYPE', 'simulation'),
         DeclareLaunchArgument('enable_control', default_value='false'),
         DeclareLaunchArgument('use_noise', default_value='true'),
+        DeclareLaunchArgument('noise_model', default_value='uvdar', choices=['uvdar', 'paper_gaussian']),
         DeclareLaunchArgument('noise_scale', default_value='1.0'),
         DeclareLaunchArgument('dropout_probability', default_value='0.02'),
         DeclareLaunchArgument('marker_dropout_probability', default_value='0.05'),
@@ -49,13 +50,16 @@ def generate_launch_description():
             package='uvdar_relative_pose_simulator',
             executable='noisy_relative_pose.py',
             output='screen',
-            parameters=[{
+            parameters=[PathJoinSubstitution([
+                FindPackageShare('uvdar_relative_pose_simulator'), 'config', 'paper_gaussian.yaml',
+            ]), {
                 'use_sim_time': True,
                 'agent_names': list(agents),
                 'agent_ids': list(agents.values()),
                 'marker_dropout_probability': ParameterValue(
                     LaunchConfiguration('marker_dropout_probability'), value_type=float),
                 'seed': ParameterValue(LaunchConfiguration('seed'), value_type=int),
+                'noise_model': ParameterValue(LaunchConfiguration('noise_model'), value_type=str),
                 'noise_scale': ParameterValue(LaunchConfiguration('noise_scale'), value_type=float),
                 'dropout_probability': ParameterValue(
                     LaunchConfiguration('dropout_probability'), value_type=float),

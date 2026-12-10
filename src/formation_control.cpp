@@ -9,6 +9,7 @@
 #include <cmath>
 #include <optional>
 
+#include <Eigen/LU>
 #include <boost/circular_buffer.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
@@ -79,6 +80,7 @@ namespace difec_ron
 
       const bool control_enabled = declare_parameter("control.enabled", false);
       declare_parameter("control.use_noise", true);
+      declare_parameter("control.compare_commands", false);
       declare_parameter("control.planar", false);
       declare_parameter("control.repeat_commands", false);
       declare_parameter("control.admissible_overshoot_probability", 0.3, range(1e-12, 0.5));
@@ -258,19 +260,25 @@ namespace difec_ron
         m_pub_vis_p_c1s->get_subscription_count() > 0);
 
       // | ----------------------- APPLY DIFEC ---------------------- |
-      vec3_t u;
-      double omega;
-      if (get_parameter("control.use_noise").as_bool())
+      const bool use_noise = get_parameter("control.use_noise").as_bool();
+      auto [u, omega] = use_noise ? difec_ron(agent_meass, now, fil_freq, vis)
+                                  : difec(agent_meass, now, fil_freq, vis);
+      if (get_parameter("control.compare_commands").as_bool() &&
+          get_parameter("control.enabled").as_bool())
       {
-        const auto action = difec_ron(agent_meass, now, fil_freq, vis);
-        u = action.first;
-        omega = action.second;
-      }
-      else
-      {
-        const auto action = difec(agent_meass, now, fil_freq, vis);
-        u = action.first;
-        omega = action.second;
+        visualization::DebugMarkers comparison_vis(false);
+        const auto active = std::make_pair(u, omega);
+        const auto other = use_noise ? difec(agent_meass, now, fil_freq, comparison_vis)
+                                     : difec_ron(agent_meass, now, fil_freq, comparison_vis);
+        const auto& plain = use_noise ? other : active;
+        const auto& robust = use_noise ? active : other;
+        RCLCPP_INFO_STREAM(get_logger(),
+          "Command comparison: stamp_ns=" << now.nanoseconds()
+          << " neighbors=" << agent_meass.size() << " period_s=" << period
+          << " plain_u=[" << plain.first.transpose() << "] plain_yaw_rate=" << plain.second
+          << " robust_u=[" << robust.first.transpose() << "] robust_yaw_rate=" << robust.second
+          << " delta_u_norm=" << (robust.first - plain.first).norm()
+          << " delta_yaw_rate=" << robust.second - plain.second);
       }
 
       RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Calculated action is u: " << u.transpose() << "^T, omega: " << omega << ". Average input frequency: " << fil_freq << "Hz");
@@ -343,12 +351,16 @@ namespace difec_ron
         RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100, "[FormationControl]: Target ID: " << m.id << " has heading sigma: " << m.sig << " rad");
     
         // | --------------------- calculate p_c1 --------------------- |
-        // TODO: proper inverse calculation and checking
         vec3_t p_c1 = m.p;
-        if (!p_md.isZero())
+        if (!p_md.isZero() && !m.C.isZero(0.0))
         {
-          const double sig_p = p_md.norm()/sqrt(p_md.transpose() * m.C.inverse() * p_md);
-          p_c1 += sig_p*p_md.normalized()*mrs_lib::probit(l);
+          mat3_t covariance = m.C;
+          // A zero sigma on one axis can make the position covariance singular.
+          if (!covariance.fullPivLu().isInvertible())
+            covariance.diagonal().array() += covariance.cwiseAbs().maxCoeff() * 1e-12;
+          const double precision = p_md.dot(covariance.inverse() * p_md);
+          if (std::isfinite(precision) && precision > 0.0)
+            p_c1 += p_md * (mrs_lib::probit(l) / std::sqrt(precision));
         }
         const rads_t psi_c = m.sig * mrs_lib::signum(psi_md) * mrs_lib::probit(l) + m.psi;
     
@@ -357,31 +369,44 @@ namespace difec_ron
         // convert envelope the circular gaussian distribution with a 3D gaussian
         const auto [p_dRp, C_t] = envelope_circular_gaussian(p_dR, m.sig);
         const vec3_t p_mdRp = m.p - p_dRp;
-        const vec3_t dir = p_mdRp.normalized();
         // the merged gaussian distrubution around the measurement
         const mat3_t C_c = m.C + C_t;
-        // project the merged and offset distribution to a line between p_m and p_dR
-        const auto [mu, sig] = project_gaussian_to_line(m.p, C_c, p_dRp, dir);
-        // calculate the resulting vector that intersects the desired overshoot probability ellipsoid
-        const double len = mu + sig*mrs_lib::probit(l);
-        const vec3_t p_c2 = p_dRp + dir.normalized() * len;
+        const bool exact_reciprocal_position = C_c.isZero(0.0);
+        vec3_t p_c2 = m.p;
+        vec3_t reciprocal_action = p_mdRp;
+        if (!exact_reciprocal_position)
+        {
+          const vec3_t dir = p_mdRp.normalized();
+          const auto [mu, sig] = project_gaussian_to_line(m.p, C_c, p_dRp, dir);
+          const double len = mu + sig*mrs_lib::probit(l);
+          p_c2 = p_dRp + dir.normalized() * len;
+          reciprocal_action = clamp(p_c2 - p_dRp, vec3_t::Zero(), p_mdRp);
+        }
+        RCLCPP_DEBUG_STREAM_THROTTLE(get_logger(), *get_clock(), 100,
+          "Neighbor " << m.id << " reciprocal position: plain=" << (m.p - p_dR).transpose()
+          << ", raw=" << p_mdRp.transpose()
+          << ", candidate=" << (p_c2 - p_dRp).transpose()
+          << ", applied=" << reciprocal_action.transpose()
+          << ", zero covariance=" << exact_reciprocal_position);
     
         // | --------------------- calculate p_c3 --------------------- |
         const rads_t beta = -std::atan2(m.p.y(), m.p.x());
+        const rads_t beta_desired = -std::atan2(d.p.y(), d.p.x());
         const mat3_t R_beta( anax_t(beta.value(), vec3_t::UnitZ()) );
         const mat3_t C_r = R_beta*m.C*R_beta.transpose();
         const double sig_gamma = std::sqrt(C_r(1, 1))/m.p.norm();
-        const rads_t tot_angle = sig_gamma * mrs_lib::signum(d.psi - m.psi) * mrs_lib::probit(l);
+        const rads_t tot_angle = sig_gamma * mrs_lib::signum(beta_desired - beta) * mrs_lib::probit(l);
         const mat3_t R_tot( anax_t(tot_angle.value(), vec3_t::UnitZ()) );
         const vec3_t p_c3 = R_tot*m.p;
     
         // | ------------- accumulate the calculated stuff ------------ |
         const mat3_t S = skew_symmetric(vec3_t::UnitZ());
-        u_accum_1 += clamp(p_c1 - d.p, vec3_t::Zero(), p_md);
-        u_accum_2 += clamp(p_c2 - p_dRp, vec3_t::Zero(), p_mdRp);
+        u_accum_1 += m.C.isZero(0.0) ? p_md : clamp(p_c1 - d.p, vec3_t::Zero(), p_md);
+        u_accum_2 += reciprocal_action;
         const double tmp1 = d.p.transpose()*S.transpose()*p_c3;
         const double tmp2 = d.p.transpose()*S.transpose()*m.p;
-        omega_accum_1 += clamp(tmp1, 0.0, tmp2);
+        const rads_t bearing_action = clamp(tmp1, 0.0, tmp2);
+        omega_accum_1 += bearing_action.value();
         omega_accum_2 += clamp(psi_c - d.psi, 0.0, m.psi - d.psi);
     
         if (vis.enabled)
@@ -506,6 +531,9 @@ namespace difec_ron
     /* envelope_circular_gaussian() method //{ */
     std::pair<vec3_t, mat3_t> envelope_circular_gaussian(const vec3_t& mean, const double sig, const double bulgarian = 1.0, const double eps = 1e-9)
     {
+      if (sig == 0.0)
+        return {mean, mat3_t::Zero()};
+
       // if the standard deviation is so large that the desired certainty covers at least half of the circle, clamp it
       // cases where the deviation is larger are equivalent
       const double arc_hang = std::min(bulgarian*sig, M_PI_2); // this is half the angle of the arc
