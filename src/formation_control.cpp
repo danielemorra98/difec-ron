@@ -368,10 +368,11 @@ namespace difec_ron
     
         // | --------------------- calculate p_c3 --------------------- |
         const rads_t beta = -std::atan2(m.p.y(), m.p.x());
+        const rads_t beta_desired = -std::atan2(d.p.y(), d.p.x());
         const mat3_t R_beta( anax_t(beta.value(), vec3_t::UnitZ()) );
         const mat3_t C_r = R_beta*m.C*R_beta.transpose();
         const double sig_gamma = std::sqrt(C_r(1, 1))/m.p.norm();
-        const rads_t tot_angle = sig_gamma * mrs_lib::signum(d.psi - m.psi) * mrs_lib::probit(l);
+        const rads_t tot_angle = sig_gamma * mrs_lib::signum(beta_desired - beta) * mrs_lib::probit(l);
         const mat3_t R_tot( anax_t(tot_angle.value(), vec3_t::UnitZ()) );
         const vec3_t p_c3 = R_tot*m.p;
     
