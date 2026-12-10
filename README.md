@@ -162,3 +162,24 @@ edge-length error and relative heading error.
 This is a sequential comparison. DIFEC-RON starts from the formation reached
 by plain DIFEC. Use independently restarted runs to compare convergence from
 the same initial formation.
+
+For a fresh-start comparison, use a separate run per controller and repeat
+the pair with several sensor seeds. Put all run directories under one batch
+directory. For example, from a terminal with Jazzy and the workspace sourced:
+
+```bash
+for seed in 42 43 44; do
+  for mode in difec difec-ron; do
+    /usr/bin/python3 difec-ron/scripts/run_formation_experiment.py \
+      --mode "$mode" --seed "$seed" --seconds 25 \
+      --output "bags/fresh-comparison/${seed}_${mode}"
+  done
+done
+/usr/bin/python3 difec-ron/scripts/plot_formation_experiment.py \
+  --compare bags/fresh-comparison --final-window 5
+```
+
+The comparison plots show the full convergence histories and pair the final
+five-second RMSE values by seed. The two controllers start from the same
+configured spawn poses, with the same sensor settings. Their closed-loop
+trajectories can expose the sensor to different geometries.

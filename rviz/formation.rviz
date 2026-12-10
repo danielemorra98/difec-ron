@@ -1,0 +1,155 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Ground grid (1 m)
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 24
+      Alpha: 0.4
+      Color: 105; 119; 138
+      Plane: XY
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Class: rviz_default_plugins/Odometry
+      Name: UAV 1 ground truth
+      Enabled: true
+      Keep: 1
+      Position Tolerance: 0
+      Angle Tolerance: 0
+      Covariance:
+        Value: false
+      Shape:
+        Value: Arrow
+        Color: 84; 188; 255
+        Alpha: 1
+        Shaft Length: 0.55
+        Shaft Radius: 0.07
+        Head Length: 0.25
+        Head Radius: 0.15
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /multirotor_simulator/uav1/odom
+      Value: true
+    - Class: rviz_default_plugins/Odometry
+      Name: UAV 2 ground truth
+      Enabled: true
+      Keep: 1
+      Position Tolerance: 0
+      Angle Tolerance: 0
+      Covariance:
+        Value: false
+      Shape:
+        Value: Arrow
+        Color: 97; 219; 143
+        Alpha: 1
+        Shaft Length: 0.55
+        Shaft Radius: 0.07
+        Head Length: 0.25
+        Head Radius: 0.15
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /multirotor_simulator/uav2/odom
+      Value: true
+    - Class: rviz_default_plugins/Odometry
+      Name: UAV 3 ground truth
+      Enabled: true
+      Keep: 1
+      Position Tolerance: 0
+      Angle Tolerance: 0
+      Covariance:
+        Value: false
+      Shape:
+        Value: Arrow
+        Color: 255; 122; 156
+        Alpha: 1
+        Shaft Length: 0.55
+        Shaft Radius: 0.07
+        Head Length: 0.25
+        Head Radius: 0.15
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /multirotor_simulator/uav3/odom
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Desired formation (UAV 1)
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /uav1/formation_control/visualization_formation
+      Value: true
+    - Class: rviz_default_plugins/Marker
+      Name: UAV 1 velocity command
+      Enabled: false
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /uav1/formation_control/visualization_u
+      Value: false
+    - Class: rviz_default_plugins/MarkerArray
+      Name: UAV 1 correction terms
+      Enabled: false
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /uav1/formation_control/visualization_p_c12
+      Value: false
+    - Class: rviz_default_plugins/MarkerArray
+      Name: UAV 1 covariance and intermediate geometry
+      Enabled: false
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /uav1/formation_control/visualization_p_c1
+      Value: false
+  Enabled: true
+  Global Options:
+    Fixed Frame: simulator_origin
+    Background Color: 22; 28; 37
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 20
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 1
+      Name: Current View
+      Pitch: 1.15
+      Target Frame: <Fixed Frame>
+      Yaw: 1.57
+    Saved: []

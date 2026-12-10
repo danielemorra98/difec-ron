@@ -5,6 +5,7 @@ startup_window: commands
 pre_window: >-
   export DIFEC_WORKSPACE=<%= Shellwords.escape(ENV.fetch('DIFEC_WORKSPACE')) %>
   ROS_DOMAIN_ID=<%= Shellwords.escape(ENV.fetch('ROS_DOMAIN_ID')) %>
+  DIFEC_SENSOR_SEED=<%= Shellwords.escape(ENV.fetch('DIFEC_SENSOR_SEED', '42')) %>
   RMW_IMPLEMENTATION=rmw_zenoh_cpp
   ROS_AUTOMATIC_DISCOVERY_RANGE=<%= Shellwords.escape(ENV.fetch('ROS_AUTOMATIC_DISCOVERY_RANGE')) %>;
   source <%= Shellwords.escape(File.join(ENV.fetch('DIFEC_TMUX_DIR'), 'three_drones_env.sh')) %>
@@ -21,7 +22,7 @@ windows:
       panes:
         - |
           if timeout 15s bash -c 'until (: </dev/tcp/127.0.0.1/7447) 2>/dev/null; do sleep 0.2; done'; then
-            ros2 launch difec_ron mrs_simulation.launch.py
+            ros2 launch difec_ron mrs_simulation.launch.py "seed:=$DIFEC_SENSOR_SEED"
           else
             echo "Zenoh router did not become reachable. Check the router window."
           fi
